@@ -10,6 +10,7 @@ from openpilot.cereal import log, messaging
 from opendbc.car.structs import car
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.honda.values import CAR as HONDA
+from opendbc.car.hyundai.values import CAR as HYUNDAI
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_CTRL
@@ -22,13 +23,13 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.common.test import OpenpilotTestCase
 
 
-def _make_controller(enhanced=False, nnlc=False):
+def _make_controller(enhanced=False, nnlc=False, car_name=HONDA.HONDA_CIVIC, friction_speed_aware=True):
   params = Params()
   params.put_bool("EnforceTorqueControl", True, block=True)
   params.put_bool("LateralJerkTorqueController", enhanced, block=True)
   params.put_bool("NeuralNetworkLateralControl", nnlc, block=True)
+  params.put_bool("LateralFrictionSpeedAware", friction_speed_aware, block=True)
 
-  car_name = HONDA.HONDA_CIVIC
   CarInterface = interfaces[car_name]
   CP = CarInterface.get_non_essential_params(car_name)
   CP_SP = CarInterface.get_non_essential_params_sp(CP, car_name)
@@ -59,9 +60,10 @@ def _make_model_v2():
   return model
 
 
-def _run_update(controller, VM):
+def _run_update(controller, VM, v_ego=30, desired_curvature=0.5, a_ego=0.0):
   CS = car.CarState.new_message()
-  CS.vEgo = 30
+  CS.vEgo = v_ego
+  CS.aEgo = a_ego
   CS.steeringPressed = False
   lp = generate_deviceMotion()
   pose = Pose.from_device_motion(lp.deviceMotion)
@@ -69,7 +71,7 @@ def _run_update(controller, VM):
   model_v2 = _make_model_v2().modelV2
   controller.extension.update_model_v2(model_v2)
   controller.extension.update_lateral_lag(0.2)
-  return controller.update(True, CS, VM, params, False, 0.5, pose, False, 0.2)
+  return controller.update(True, CS, VM, params, False, desired_curvature, pose, False, 0.2)
 
 
 class TestLatControlTorqueExt(OpenpilotTestCase):
@@ -107,3 +109,35 @@ class TestLatControlTorqueExt(OpenpilotTestCase):
     controller, VM, _ = _make_controller(enhanced=True, nnlc=True)
     output_torque, _, pid_log = _run_update(controller, VM)
     assert pid_log.active
+
+  def test_friction_speed_aware_selection(self):
+    # only cars that provide a friction model use it, and only with the toggle on
+    controller, _, _ = _make_controller(enhanced=True)
+    assert controller.extension._friction_in_torque_space is None
+    controller, _, _ = _make_controller(enhanced=True, car_name=HYUNDAI.GENESIS_GV60_EV_1ST_GEN)
+    assert controller.extension._friction_in_torque_space is not None
+    controller, _, _ = _make_controller(enhanced=True, car_name=HYUNDAI.GENESIS_GV60_EV_1ST_GEN, friction_speed_aware=False)
+    assert controller.extension._friction_in_torque_space is None
+
+  def _gv60_torque(self, friction_speed_aware, **kwargs):
+    controller, VM, _ = _make_controller(enhanced=True, car_name=HYUNDAI.GENESIS_GV60_EV_1ST_GEN, friction_speed_aware=friction_speed_aware)
+    output_torque, _, pid_log = _run_update(controller, VM, **kwargs)
+    assert pid_log.active
+    return output_torque
+
+  def test_friction_speed_aware_highway_unchanged(self):
+    for desired_curvature in (1e-5, 1e-4, 1e-3):
+      kwargs = dict(v_ego=30, desired_curvature=desired_curvature)
+      assert self._gv60_torque(True, **kwargs) == self._gv60_torque(False, **kwargs)
+
+  def test_friction_speed_aware_steady_crawl_unchanged(self):
+    kwargs = dict(v_ego=1.5, desired_curvature=2e-3, a_ego=0.0)
+    assert self._gv60_torque(True, **kwargs) == self._gv60_torque(False, **kwargs)
+
+  def test_friction_speed_aware_low_speed_and_launch(self):
+    # about 2.5 degrees of steering wheel error: more help at city speed and when pulling away
+    for kwargs in (dict(v_ego=8, desired_curvature=8.7e-4), dict(v_ego=1.5, desired_curvature=2e-3, a_ego=1.5)):
+      stock = self._gv60_torque(False, **kwargs)
+      speed_aware = self._gv60_torque(True, **kwargs)
+      assert np.sign(speed_aware) == np.sign(stock)
+      assert abs(speed_aware) > abs(stock) + 0.02

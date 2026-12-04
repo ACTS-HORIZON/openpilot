@@ -4,6 +4,8 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import math
+
 from opendbc.car.lateral import FRICTION_THRESHOLD
 from opendbc.sunnypilot.car.interfaces import LatControlInputs
 from opendbc.sunnypilot.car.lateral_ext import get_friction as get_friction_in_torque_space
@@ -17,13 +19,15 @@ class LatControlTorqueJerkAware(LatControlTorqueExtBase):
     super().__init__(lac_torque, CP, CP_SP, CI)
     self.params = Params()
     self._jerk_aware_enabled = self.params.get_bool("LateralJerkTorqueController")
+    # Car-specific speed-aware friction compensation (None for cars without one, or when switched off)
+    self._friction_in_torque_space = CI.friction_in_torque_space() if self.params.get_bool("LateralFrictionSpeedAware") else None
 
   def update_limits(self):
     if not self._jerk_aware_enabled:
       return
     self._pid.set_limits(self.lac_torque.steer_max, -self.lac_torque.steer_max)
 
-  def update_jerk_aware_torque_control(self, CS, roll_compensation, gravity_adjusted_lateral_accel):
+  def update_jerk_aware_torque_control(self, CS, VM, roll_compensation, gravity_adjusted_lateral_accel):
     if not self._jerk_aware_enabled:
       return
 
@@ -48,6 +52,13 @@ class LatControlTorqueJerkAware(LatControlTorqueExtBase):
     )
 
     friction_input = self.update_friction_input(self._desired_lateral_accel, self._actual_lateral_accel)
-    self._ff += get_friction_in_torque_space(friction_input, self._lateral_accel_deadzone, FRICTION_THRESHOLD, self.torque_params)
+    if self._friction_in_torque_space is not None:
+      # lateral accel one degree of steering wheel is worth at this speed, so the car's friction model can
+      # work in steering wheel degrees (where the friction physically is) instead of a fixed lateral accel
+      lat_accel_per_steer_deg = abs(VM.calc_curvature(math.radians(1.0), CS.vEgo, 0.0)) * CS.vEgo ** 2
+      self._ff += self._friction_in_torque_space(friction_input, self._lateral_accel_deadzone, CS.vEgo, CS.aEgo,
+                                                 lat_accel_per_steer_deg, self.torque_params)
+    else:
+      self._ff += get_friction_in_torque_space(friction_input, self._lateral_accel_deadzone, FRICTION_THRESHOLD, self.torque_params)
 
     self.update_output_torque(CS)

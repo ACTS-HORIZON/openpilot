@@ -48,6 +48,13 @@ class TorqueSettingsLayout(Widget):
                              "more smoothly through turns. Works with Self-Tune and custom tuning. " +
                              "Thanks to @twilsonco for the implementation."),
     )
+    self._friction_speed_aware_toggle = toggle_item_sp(
+      param="LateralFrictionSpeedAware",
+      title=lambda: tr("Speed-Aware Steering Friction"),
+      description=lambda: tr("Uses the car's measured steering friction at each speed, so small corrections get through " +
+                             "at low and medium speed instead of the wheel sticking and then jumping. Needs Lateral Jerk " +
+                             "Torque Controller. Only has an effect on cars with a measured friction model (GV60)."),
+    )
     self._torque_control_versions = ListItemSP(
       title=tr("Torque Control Tune Version"),
       description="Select the version of Torque Control Tune to use.",
@@ -115,6 +122,7 @@ class TorqueSettingsLayout(Widget):
 
     items = [
       self._jerk_aware_toggle,
+      self._friction_speed_aware_toggle,
       self._torque_control_versions,
       self._self_tune_toggle,
       self._relaxed_tune_toggle,
@@ -161,6 +169,7 @@ class TorqueSettingsLayout(Widget):
     super()._update_state()
     nnlc_enabled = ui_state.params.get_bool("NeuralNetworkLateralControl")
     self._jerk_aware_toggle.action_item.set_enabled(ui_state.is_offroad() and not nnlc_enabled)
+    self._friction_speed_aware_toggle.action_item.set_enabled(ui_state.is_offroad() and self._jerk_aware_toggle.action_item.get_state())
     if not ui_state.params.get_bool("LiveTorqueParamsToggle"):
       ui_state.params.remove("LiveTorqueParamsRelaxedToggle")
       self._relaxed_tune_toggle.action_item.set_state(False)
