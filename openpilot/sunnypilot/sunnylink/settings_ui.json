@@ -376,6 +376,27 @@
                   ]
                 },
                 {
+                  "key": "LateralSpeedChangeCompensation",
+                  "widget": "toggle",
+                  "title": "Speed Change Compensation",
+                  "description": "Keeps the steering request matched to the road when the car speeds up or slows down in a turn, so it does not run wide while accelerating or tighten while slowing. No effect at steady speed.",
+                  "visibility": [
+                    {
+                      "type": "not",
+                      "condition": {
+                        "type": "capability",
+                        "field": "steer_control_type",
+                        "equals": "angle"
+                      }
+                    }
+                  ],
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
+                    }
+                  ]
+                },
+                {
                   "key": "LiveTorqueParamsToggle",
                   "widget": "toggle",
                   "title": "Self-Tune",

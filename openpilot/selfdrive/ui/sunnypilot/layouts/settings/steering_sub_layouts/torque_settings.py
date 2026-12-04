@@ -55,6 +55,13 @@ class TorqueSettingsLayout(Widget):
                              "at low and medium speed instead of the wheel sticking and then jumping. Needs Lateral Jerk " +
                              "Torque Controller. Only has an effect on cars with a measured friction model (GV60)."),
     )
+    self._speed_change_comp_toggle = toggle_item_sp(
+      param="LateralSpeedChangeCompensation",
+      title=lambda: tr("Speed Change Compensation"),
+      description=lambda: tr("Keeps the steering request matched to the road when the car speeds up or slows down " +
+                             "in a turn, so it does not run wide while accelerating or tighten while slowing. " +
+                             "No effect at steady speed."),
+    )
     self._torque_control_versions = ListItemSP(
       title=tr("Torque Control Tune Version"),
       description="Select the version of Torque Control Tune to use.",
@@ -123,6 +130,7 @@ class TorqueSettingsLayout(Widget):
     items = [
       self._jerk_aware_toggle,
       self._friction_speed_aware_toggle,
+      self._speed_change_comp_toggle,
       self._torque_control_versions,
       self._self_tune_toggle,
       self._relaxed_tune_toggle,
@@ -170,6 +178,7 @@ class TorqueSettingsLayout(Widget):
     nnlc_enabled = ui_state.params.get_bool("NeuralNetworkLateralControl")
     self._jerk_aware_toggle.action_item.set_enabled(ui_state.is_offroad() and not nnlc_enabled)
     self._friction_speed_aware_toggle.action_item.set_enabled(ui_state.is_offroad() and self._jerk_aware_toggle.action_item.get_state())
+    self._speed_change_comp_toggle.action_item.set_enabled(ui_state.is_offroad())
     if not ui_state.params.get_bool("LiveTorqueParamsToggle"):
       ui_state.params.remove("LiveTorqueParamsRelaxedToggle")
       self._relaxed_tune_toggle.action_item.set_state(False)

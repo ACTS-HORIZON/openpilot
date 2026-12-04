@@ -7,6 +7,7 @@ from opendbc.car.lateral import FRICTION_THRESHOLD, get_friction
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
+from openpilot.common.params import Params
 from openpilot.common.pid import PIDController
 
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_ext import LatControlTorqueExt
@@ -34,6 +35,29 @@ JERK_GAIN = 0.22
 LAT_ACCEL_REQUEST_BUFFER_SECONDS = 1.0
 VERSION = 2
 
+# Speed change compensation.
+# The request is a curvature, but it is carried across the actuation delay as a lateral acceleration computed
+# with the speed at the time of the request (curvature * v^2). If the car speeds up or slows down during the
+# delay, that lateral acceleration belongs to a different curvature at the new speed: accelerating, the car is
+# asked for (and delivers) too little and runs wide; slowing, too much and it tightens. The error is 2*a*delay/v,
+# e.g. 9% at 2 m/s^2 and 30 mph. In the logs (2026-08..12) lane drift in turns follows the curvature error, not
+# the lateral accel error. Rescaling by the speed ratio restores the requested curvature; at constant speed
+# the factor is exactly 1.
+SPEED_COMP_FADE_IN_BP = [5.0, 8.0]   # m/s, no correction at low speed where a/v is large and noisy
+SPEED_COMP_FACTOR_LIMITS = (0.75, 1.3)
+# How much of the delay to predict speed over for the feedforward. The delayed-setpoint correction above is
+# exact bookkeeping; this part is a prediction (a_ego held for the delay), and in the closed-loop simulation
+# predicting the whole delay overshoots under hard acceleration when the true actuator delay is shorter than
+# the learned one, while half is close to neutral for both short and long delays.
+SPEED_COMP_FF_HORIZON = 0.5
+
+
+def speed_change_factor(v_from: float, v_to: float) -> float:
+  """lateral accel scale that keeps curvature the same when speed goes from v_from to v_to"""
+  factor = float(np.clip((v_to / max(v_from, 1.0)) ** 2, *SPEED_COMP_FACTOR_LIMITS))
+  weight = float(np.interp(min(v_from, v_to), SPEED_COMP_FADE_IN_BP, [0.0, 1.0]))
+  return 1.0 + weight * (factor - 1.0)
+
 class LatControlTorque(LatControl):
   def __init__(self, CP, CP_SP, CI, dt):
     super().__init__(CP, CP_SP, CI, dt)
@@ -45,6 +69,8 @@ class LatControlTorque(LatControl):
     self.steering_angle_deadzone_deg = self.torque_params.steeringAngleDeadzoneDeg
     self.lat_accel_request_buffer_len = int(LAT_ACCEL_REQUEST_BUFFER_SECONDS / self.dt)
     self.lat_accel_request_buffer = deque([0.] * self.lat_accel_request_buffer_len , maxlen=self.lat_accel_request_buffer_len)
+    self.speed_request_buffer = deque([0.] * self.lat_accel_request_buffer_len, maxlen=self.lat_accel_request_buffer_len)
+    self.speed_change_compensation = Params().get_bool("LateralSpeedChangeCompensation")
     self.lookahead_frames = int(JERK_LOOKAHEAD_SECONDS / self.dt)
     self.jerk_filter = FirstOrderFilter(0.0, 1 / (2 * np.pi * LP_FILTER_CUTOFF_HZ), self.dt)
 
@@ -71,6 +97,7 @@ class LatControlTorque(LatControl):
     measurement = measured_curvature * CS.vEgo ** 2
     future_desired_lateral_accel = desired_curvature * CS.vEgo ** 2
     self.lat_accel_request_buffer.append(future_desired_lateral_accel)
+    self.speed_request_buffer.append(CS.vEgo)
 
     roll_compensation = params.roll * ACCELERATION_DUE_TO_GRAVITY
     curvature_deadzone = abs(VM.calc_curvature(math.radians(self.steering_angle_deadzone_deg), CS.vEgo, 0.0))
@@ -78,6 +105,11 @@ class LatControlTorque(LatControl):
 
     delay_frames = int(np.clip(lat_delay / self.dt + 1, 1, self.lat_accel_request_buffer_len))
     expected_lateral_accel = self.lat_accel_request_buffer[-delay_frames]
+    if self.speed_change_compensation:
+      # the delayed request, as the lateral accel its curvature needs at today's speed
+      expected_lateral_accel *= speed_change_factor(self.speed_request_buffer[-delay_frames], CS.vEgo)
+      # today's request takes effect about one delay from now, at the speed the car will have by then
+      future_desired_lateral_accel *= speed_change_factor(CS.vEgo, max(CS.vEgo + CS.aEgo * lat_delay * SPEED_COMP_FF_HORIZON, 0.0))
     setpoint = expected_lateral_accel
     error = setpoint - measurement
 

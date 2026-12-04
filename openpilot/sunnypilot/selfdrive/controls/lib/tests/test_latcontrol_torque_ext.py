@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import numpy as np
+import pytest
 
 from openpilot.cereal import log, messaging
 from opendbc.car.structs import car
@@ -15,7 +16,7 @@ from opendbc.car.vehicle_model import VehicleModel
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.car.helpers import convert_to_capnp
-from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
+from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque, speed_change_factor
 from openpilot.selfdrive.locationd.helpers import Pose
 from openpilot.common.mock.generators import generate_deviceMotion
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
@@ -23,12 +24,13 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.common.test import OpenpilotTestCase
 
 
-def _make_controller(enhanced=False, nnlc=False, car_name=HONDA.HONDA_CIVIC, friction_speed_aware=True):
+def _make_controller(enhanced=False, nnlc=False, car_name=HONDA.HONDA_CIVIC, friction_speed_aware=True, speed_change_compensation=True):
   params = Params()
   params.put_bool("EnforceTorqueControl", True, block=True)
   params.put_bool("LateralJerkTorqueController", enhanced, block=True)
   params.put_bool("NeuralNetworkLateralControl", nnlc, block=True)
   params.put_bool("LateralFrictionSpeedAware", friction_speed_aware, block=True)
+  params.put_bool("LateralSpeedChangeCompensation", speed_change_compensation, block=True)
 
   CarInterface = interfaces[car_name]
   CP = CarInterface.get_non_essential_params(car_name)
@@ -60,10 +62,11 @@ def _make_model_v2():
   return model
 
 
-def _run_update(controller, VM, v_ego=30, desired_curvature=0.5, a_ego=0.0):
+def _run_update(controller, VM, v_ego=30, desired_curvature=0.5, a_ego=0.0, steering_angle_deg=0.0):
   CS = car.CarState.new_message()
   CS.vEgo = v_ego
   CS.aEgo = a_ego
+  CS.steeringAngleDeg = steering_angle_deg
   CS.steeringPressed = False
   lp = generate_deviceMotion()
   pose = Pose.from_device_motion(lp.deviceMotion)
@@ -141,3 +144,44 @@ class TestLatControlTorqueExt(OpenpilotTestCase):
       speed_aware = self._gv60_torque(True, **kwargs)
       assert np.sign(speed_aware) == np.sign(stock)
       assert abs(speed_aware) > abs(stock) + 0.02
+
+  def test_speed_change_factor(self):
+    # same curvature at a different speed needs lateral accel scaled by the speed ratio squared
+    assert speed_change_factor(20.0, 20.0) == 1.0
+    assert speed_change_factor(20.0, 22.0) == pytest.approx((22.0 / 20.0) ** 2)
+    assert speed_change_factor(22.0, 20.0) == pytest.approx((20.0 / 22.0) ** 2)
+    # bounded, and off at low speed
+    assert speed_change_factor(10.0, 20.0) == pytest.approx(1.3)
+    assert speed_change_factor(20.0, 10.0) == pytest.approx(0.75)
+    assert speed_change_factor(2.0, 4.0) == 1.0
+    assert speed_change_factor(0.0, 3.0) == 1.0
+
+  def _coast_through_turn(self, speed_change_compensation, accel, v0=18.0, curvature=5e-3, seconds=3.0):
+    # hold the wheel exactly on the requested curvature while the speed changes; the controller should see no error
+    controller, VM, _ = _make_controller(enhanced=True, car_name=HYUNDAI.GENESIS_GV60_EV_1ST_GEN, friction_speed_aware=False,
+                                         speed_change_compensation=speed_change_compensation)
+    errors = []
+    v = v0
+    for _ in range(int(seconds / DT_CTRL)):
+      # sunnypilot convention in this controller: measured curvature = -VM.calc_curvature(angle)
+      angle = -np.degrees(VM.get_steer_from_curvature(curvature, v, 0.0))
+      _, _, pid_log = _run_update(controller, VM, v_ego=v, desired_curvature=curvature, a_ego=accel, steering_angle_deg=float(angle))
+      errors.append(pid_log.desiredLateralAccel - pid_log.actualLateralAccel)
+      v += accel * DT_CTRL
+    return np.array(errors[int(1.0 / DT_CTRL):])
+
+  def test_speed_change_compensation_removes_false_error(self):
+    for accel in (-2.0, 2.5):
+      stale = self._coast_through_turn(False, accel)
+      fixed = self._coast_through_turn(True, accel)
+      # without it the controller believes it is off by several percent of the request, in the direction that
+      # makes the car run wide when accelerating and tighten when slowing
+      assert np.all(np.sign(stale) == -np.sign(accel))
+      assert np.min(np.abs(stale)) > 0.03
+      assert np.max(np.abs(fixed)) < 0.005
+
+  def test_speed_change_compensation_steady_speed_unchanged(self):
+    for v in (10.0, 20.0, 30.0):
+      on = self._coast_through_turn(True, 0.0, v0=v, seconds=1.5)
+      off = self._coast_through_turn(False, 0.0, v0=v, seconds=1.5)
+      assert np.array_equal(on, off)
