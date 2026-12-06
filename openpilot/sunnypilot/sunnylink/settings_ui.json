@@ -376,6 +376,37 @@
                   ]
                 },
                 {
+                  "key": "LateralFrictionLoadAware",
+                  "widget": "toggle",
+                  "title": "Load-Aware Steering Friction",
+                  "description": "Adds friction compensation as the steering loads up in a corner, so the wheel starts unwinding with the request instead of holding and then letting go in steps. No effect driving straight. Needs Speed-Aware Steering Friction.",
+                  "visibility": [
+                    {
+                      "type": "not",
+                      "condition": {
+                        "type": "capability",
+                        "field": "steer_control_type",
+                        "equals": "angle"
+                      }
+                    }
+                  ],
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
+                    },
+                    {
+                      "type": "param",
+                      "key": "LateralJerkTorqueController",
+                      "equals": true
+                    },
+                    {
+                      "type": "param",
+                      "key": "LateralFrictionSpeedAware",
+                      "equals": true
+                    }
+                  ]
+                },
+                {
                   "key": "LateralSpeedChangeCompensation",
                   "widget": "toggle",
                   "title": "Speed Change Compensation",

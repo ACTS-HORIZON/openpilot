@@ -21,6 +21,8 @@ class LatControlTorqueJerkAware(LatControlTorqueExtBase):
     self._jerk_aware_enabled = self.params.get_bool("LateralJerkTorqueController")
     # Car-specific speed-aware friction compensation (None for cars without one, or when switched off)
     self._friction_in_torque_space = CI.friction_in_torque_space() if self.params.get_bool("LateralFrictionSpeedAware") else None
+    # More friction compensation the harder the steering is loaded in a corner (part of the car's friction model)
+    self._friction_load_aware = self.params.get_bool("LateralFrictionLoadAware")
 
   def update_limits(self):
     if not self._jerk_aware_enabled:
@@ -56,8 +58,10 @@ class LatControlTorqueJerkAware(LatControlTorqueExtBase):
       # lateral accel one degree of steering wheel is worth at this speed, so the car's friction model can
       # work in steering wheel degrees (where the friction physically is) instead of a fixed lateral accel
       lat_accel_per_steer_deg = abs(VM.calc_curvature(math.radians(1.0), CS.vEgo, 0.0)) * CS.vEgo ** 2
+      # the feedforward so far is the torque that holds the requested lateral accel: how hard the steering is loaded
+      load_torque = float(self._ff) if self._friction_load_aware else 0.0
       self._ff += self._friction_in_torque_space(friction_input, self._lateral_accel_deadzone, CS.vEgo, CS.aEgo,
-                                                 lat_accel_per_steer_deg, self.torque_params)
+                                                 lat_accel_per_steer_deg, self.torque_params, load_torque)
     else:
       self._ff += get_friction_in_torque_space(friction_input, self._lateral_accel_deadzone, FRICTION_THRESHOLD, self.torque_params)
 

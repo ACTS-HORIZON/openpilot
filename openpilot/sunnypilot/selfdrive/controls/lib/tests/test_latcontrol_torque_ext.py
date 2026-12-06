@@ -24,12 +24,14 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.common.test import OpenpilotTestCase
 
 
-def _make_controller(enhanced=False, nnlc=False, car_name=HONDA.HONDA_CIVIC, friction_speed_aware=True, speed_change_compensation=True):
+def _make_controller(enhanced=False, nnlc=False, car_name=HONDA.HONDA_CIVIC, friction_speed_aware=True, speed_change_compensation=True,
+                     friction_load_aware=True):
   params = Params()
   params.put_bool("EnforceTorqueControl", True, block=True)
   params.put_bool("LateralJerkTorqueController", enhanced, block=True)
   params.put_bool("NeuralNetworkLateralControl", nnlc, block=True)
   params.put_bool("LateralFrictionSpeedAware", friction_speed_aware, block=True)
+  params.put_bool("LateralFrictionLoadAware", friction_load_aware, block=True)
   params.put_bool("LateralSpeedChangeCompensation", speed_change_compensation, block=True)
 
   CarInterface = interfaces[car_name]
@@ -122,16 +124,18 @@ class TestLatControlTorqueExt(OpenpilotTestCase):
     controller, _, _ = _make_controller(enhanced=True, car_name=HYUNDAI.GENESIS_GV60_EV_1ST_GEN, friction_speed_aware=False)
     assert controller.extension._friction_in_torque_space is None
 
-  def _gv60_torque(self, friction_speed_aware, **kwargs):
-    controller, VM, _ = _make_controller(enhanced=True, car_name=HYUNDAI.GENESIS_GV60_EV_1ST_GEN, friction_speed_aware=friction_speed_aware)
+  def _gv60_torque(self, friction_speed_aware, friction_load_aware=True, **kwargs):
+    controller, VM, _ = _make_controller(enhanced=True, car_name=HYUNDAI.GENESIS_GV60_EV_1ST_GEN, friction_speed_aware=friction_speed_aware,
+                                         friction_load_aware=friction_load_aware)
     output_torque, _, pid_log = _run_update(controller, VM, **kwargs)
     assert pid_log.active
     return output_torque
 
   def test_friction_speed_aware_highway_unchanged(self):
+    # the speed tables alone change nothing on the highway (the load-aware part is its own toggle)
     for desired_curvature in (1e-5, 1e-4, 1e-3):
       kwargs = dict(v_ego=30, desired_curvature=desired_curvature)
-      assert self._gv60_torque(True, **kwargs) == self._gv60_torque(False, **kwargs)
+      assert self._gv60_torque(True, False, **kwargs) == self._gv60_torque(False, False, **kwargs)
 
   def test_friction_speed_aware_steady_crawl_unchanged(self):
     kwargs = dict(v_ego=1.5, desired_curvature=2e-3, a_ego=0.0)
@@ -144,6 +148,27 @@ class TestLatControlTorqueExt(OpenpilotTestCase):
       speed_aware = self._gv60_torque(True, **kwargs)
       assert np.sign(speed_aware) == np.sign(stock)
       assert abs(speed_aware) > abs(stock) + 0.02
+
+  def test_friction_load_aware_straight_unchanged(self):
+    # small requests around straight ahead: steering load is below the deadzone, so the toggle changes nothing
+    for v in (8.0, 16.5, 30.0):
+      for desired_curvature in (-0.15 / v ** 2, 0.02 / v ** 2, 0.25 / v ** 2):
+        kwargs = dict(v_ego=v, desired_curvature=desired_curvature)
+        assert self._gv60_torque(True, True, **kwargs) == self._gv60_torque(True, False, **kwargs)
+
+  def test_friction_load_aware_corner(self):
+    # asking for 1.5 m/s^2 with the wheel well short of it: more compensation in the direction of the request
+    for v in (12.0, 16.5, 25.0):
+      for sign in (-1.0, 1.0):
+        kwargs = dict(v_ego=v, desired_curvature=sign * 1.5 / v ** 2)
+        flat = self._gv60_torque(True, False, **kwargs)
+        load_aware = self._gv60_torque(True, True, **kwargs)
+        assert np.sign(load_aware) == np.sign(flat)
+        assert 0.02 < abs(load_aware) - abs(flat) < 0.081
+
+  def test_friction_load_aware_needs_speed_aware(self):
+    kwargs = dict(v_ego=16.5, desired_curvature=1.5 / 16.5 ** 2)
+    assert self._gv60_torque(False, True, **kwargs) == self._gv60_torque(False, False, **kwargs)
 
   def test_speed_change_factor(self):
     # same curvature at a different speed needs lateral accel scaled by the speed ratio squared
