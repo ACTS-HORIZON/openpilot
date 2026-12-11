@@ -42,7 +42,54 @@ class HyundaiSettings(BrandSettings):
       callback=lambda state: ui_state.params.put_bool("HyundaiPrecondClassicCan", state),
     )
 
-    self.items = [self.longitudinal_tuning_item, self.precond_status_item, self.precond_buttons, self.precond_classic_item]
+    # horizonpilot TEST: parked-only steering angle interface probe (0xCB). card runs it, writes HyundaiAngleProbeStatus
+    self.probe_status: dict | None = None
+    self.probe_status_item = ListItemSP(title=lambda: tr("Steering Angle Probe (parked test)"), description=self._probe_description)
+    self.probe_status_item.set_right_value(self._probe_right_value)
+    self.probe_buttons = dual_button_item_sp(
+      left_text=lambda: tr("Start"),
+      left_callback=lambda: self._probe_command("start"),
+      right_text=lambda: tr("Stop"),
+      right_callback=lambda: self._probe_command("stop"),
+    )
+
+    self.items = [self.longitudinal_tuning_item, self.probe_status_item, self.probe_buttons,
+                  self.precond_status_item, self.precond_buttons, self.precond_classic_item]
+
+  def _probe_command(self, cmd: str):
+    ui_state.params.put("HyundaiAngleProbeCmd", cmd)
+    self.precond_status_read_t = 0.  # refresh right away
+
+  def _probe_right_value(self) -> str:
+    st = self.probe_status
+    if st is None:
+      return ""
+    return {"idle": tr("Ready"), "running": tr("Running"), "done": tr("Done"),
+            "aborted": tr("Aborted"), "refused": tr("Not started")}.get(st.get("phase"), "")
+
+  def _probe_description(self) -> str:
+    st = self.probe_status
+    if st is None:
+      if ui_state.is_offroad():
+        return tr("Turn the car on and wait for onroad.")
+      return tr("Waiting for car... (needs this branch's panda firmware)")
+    lines = [tr("Car in P, hands OFF the wheel, wheel near center. Runs ~31 s: +5 deg, 0, -5 deg, 0, then +5 again. " +
+                "Touching the wheel or leaving P stops it.")]
+    phase = st.get("phase")
+    if phase in ("refused", "aborted") and st.get("reason"):
+      lines.append(tr("Reason: {}").format(st.get("reason")))
+    if phase == "running":
+      lines.append(tr("{} s  {}  request {} deg  gain {}").format(st.get("t"), st.get("seg"), st.get("req"), st.get("gain")))
+    lines.append(tr("Wheel now {} deg (start {}), biggest move {} deg, driver torque {}").format(
+      st.get("angle"), st.get("start_angle"), st.get("max_move"), st.get("torque")))
+    lines.append(tr("Frames sent (panda confirmed): {}   0xCB from car: {}").format(st.get("tx_echoed"), st.get("car_0xcb")))
+    mdps = st.get("mdps") or {}
+    lines.append(tr("0x0EA  b5 {}  b15 {}  b18 {}").format(mdps.get("b5", "--"), mdps.get("b15", "--"), mdps.get("b18", "--")))
+    for c in st.get("mdps_changes") or []:
+      lines.append("  " + c)
+    if phase in ("running", "done") and not st.get("tx_echoed") and (st.get("t") or 0) > 1.0:
+      lines.append(tr("WARNING: nothing transmitted. Panda blocked it or has old firmware."))
+    return "\n".join(lines)
 
   def _precond_command(self, cmd: str):
     ui_state.params.put("HyundaiPrecondCmd", cmd)
@@ -121,8 +168,16 @@ class HyundaiSettings(BrandSettings):
     if self.precond_available and time.monotonic() - self.precond_status_read_t > 0.5:
       self.precond_status_read_t = time.monotonic()
       self.precond_status = None if ui_state.is_offroad() else ui_state.params.get("HyundaiPrecondStatus")
+      self.probe_status = None if ui_state.is_offroad() else ui_state.params.get("HyundaiAngleProbeStatus")
       self.precond_frame_format = ui_state.params.get("HyundaiPrecondFrameFormat")
       self.precond_classic_item.action_item.set_state(ui_state.params.get_bool("HyundaiPrecondClassicCan"))
+
+    self.probe_status_item.set_visible(self.precond_available)
+    self.probe_status_item.show_description(True)
+    self.probe_buttons.set_visible(self.precond_available)
+    probe_ready = self.probe_status is not None
+    self.probe_buttons.action_item.left_button.set_enabled(probe_ready)
+    self.probe_buttons.action_item.right_button.set_enabled(probe_ready)
 
     self.precond_status_item.set_visible(self.precond_available)
     self.precond_status_item.show_description(True)
