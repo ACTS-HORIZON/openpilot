@@ -32,6 +32,7 @@ from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+from openpilot.sunnypilot import jetlink_adapter
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -150,7 +151,10 @@ class SelfdriveD:
     self.state_machine = StateMachine()
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
-    self.ignored_processes = {'mapd', }
+    # a dead Jetlink owner costs the big model, never engagement
+    self.ignored_processes = {'mapd', jetlink_adapter.OWNER}
+    # Jetlink's swap events: its big model joins mid-drive and can leave again. None without jetlink
+    self.jetlink_swaps = jetlink_adapter.swap_events(DT_CTRL)
 
     # Determine startup event
     is_remote = build_metadata.openpilot.comma_remote or build_metadata.openpilot.sunnypilot_remote
@@ -179,6 +183,24 @@ class SelfdriveD:
     self.car_events_sp = CarSpecificEventsSP(self.CP, self.CP_SP)
 
     self.button_state_tracker = ButtonStateTracker()
+
+  def update_jetlink_events(self):
+    """Jetlink's swap events (jetlink_repo/jetlink/openpilot/events.py). Its big model swaps in only
+    while nothing is engaged, holds engagement off for a second after, and if it drops while engaged
+    the small model drives on and the driver is told."""
+    if self.jetlink_swaps is None:
+      return
+    model_ok = self.sm.alive['modelV2'] and self.sm.valid['modelV2']
+    # the same rule as the adapter's engaged(): openpilot, or MADS armed or paused
+    flags = self.jetlink_swaps.update(model_ok, model_ok and self.sm['modelV2'].big, self.enabled or self.mads.enabled)
+    if flags.offer:
+      self.events_sp.add(custom.OnroadEventSP.EventName.bigModelAvailable)
+    if flags.link_lost:
+      self.events_sp.add(custom.OnroadEventSP.EventName.bigModelLinkLost)
+    if flags.no_entry:
+      self.events.add(EventName.bigModelLoading)  # no engaging for the second after a swap
+    if flags.chime:
+      self.events_sp.add(custom.OnroadEventSP.EventName.bigModelReady)  # the big model drives: engage now
 
   def update_events(self, CS):
     """Compute onroadEvents from carState"""
@@ -212,6 +234,8 @@ class SelfdriveD:
       self.big_model_active = True
     if not self.enabled and not model_unavailable:
       self.big_model_active = False
+
+    self.update_jetlink_events()
 
     if self.sm.recv_frame['lateralManeuverPlan'] > 0:
       self.events.add(EventName.lateralManeuver)
@@ -430,7 +454,8 @@ class SelfdriveD:
     has_disable_events = self.events.contains(ET.NO_ENTRY) and (self.events.contains(ET.SOFT_DISABLE) or self.events.contains(ET.IMMEDIATE_DISABLE))
     no_system_errors = (not has_disable_events) or (len(self.events) == num_events)
     warmup_sec = 5.
-    big_model_settling = self.big_model_loading or time.monotonic() < self.big_model_ready_t + warmup_sec
+    big_model_settling = self.big_model_loading or time.monotonic() < self.big_model_ready_t + warmup_sec or \
+      (self.jetlink_swaps is not None and self.jetlink_swaps.settling)  # a Jetlink swap drops a frame or two
     if not self.sm.all_checks() and no_system_errors and not big_model_settling:  # the load holds modelV2 and friends back on purpose
       if not self.sm.all_alive():
         self.events.add(EventName.commIssue)

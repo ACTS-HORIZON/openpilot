@@ -23,7 +23,8 @@ from openpilot.system.ui.widgets.toggle import ON_COLOR
 
 from openpilot.system.ui.sunnypilot.lib.styles import style
 from openpilot.system.ui.sunnypilot.lib.utils import NoElideButtonAction, ScrollingButtonAction
-from openpilot.system.ui.sunnypilot.widgets.list_view import ListItemSP, toggle_item_sp, option_item_sp
+from openpilot.system.ui.sunnypilot.widgets.list_view import ListItemSP, toggle_item_sp, option_item_sp, multiple_button_item_sp
+from openpilot.sunnypilot import jetlink_adapter
 from openpilot.system.ui.sunnypilot.widgets.download_status import download_status_item
 from openpilot.system.ui.sunnypilot.widgets.tree_dialog import TreeOptionDialog, TreeNode, TreeFolder
 
@@ -44,6 +45,8 @@ class ModelsLayout(Widget):
     self._refresh_start: float | None = None
     self._last_note = None
     self.last_cache_calc_time = 0
+    self._jetlink_status_t = 0.
+    self._jetlink_line_shown = None
 
     self._initialize_items()
 
@@ -66,6 +69,13 @@ class ModelsLayout(Widget):
       action_item=ScrollingButtonAction(tr("SELECT")),
       callback=lambda: self._open_source_dialog("chestnut")
     )
+
+    # Jetlink: the big model on a device on the USB-C port. Written as an index into
+    # jetlink_adapter.MODES; changes only offroad, as the USB gadget is set up parked
+    self.jetlink_item = multiple_button_item_sp(
+      tr("Jetlink"), self._jetlink_description(""),
+      buttons=[tr("Off"), tr("USB"), tr("iOS")],
+      param=jetlink_adapter.LINK_KEY, button_width=250, inline=False)
 
     self.download_item = download_status_item(lambda: tr("Download") if self._downloading else tr("Model Status"))
 
@@ -113,7 +123,46 @@ class ModelsLayout(Widget):
 
     self.items = [self.small_model_item, self.big_model_item, self.cancel_download_item, self.download_item, self.refresh_item, self.clear_cache_item,
                   self.blendful_toggle, self.lane_turn_desire_toggle, self.lane_turn_value_control, self.lagd_toggle, self.delay_control,
-                  self.camera_offset]
+                  self.camera_offset, self.jetlink_item]
+
+  @staticmethod
+  def _jetlink_description(line: str) -> str:
+    what = tr("Run comma's big driving model on a device plugged into the comma's USB-C port: a Jetson, Mac or PC (USB), " +
+              "or an iPhone or iPad running the Jetlink app (iOS). Power the comma from the car, never from that port. Turns off ADB.")
+    return f"{what}<br><br>{line}" if line else what
+
+  @staticmethod
+  def _jetlink_line(status) -> str:
+    if status is None:
+      return ""
+    if status.reason:
+      return tr("Unavailable: {}").format(status.reason)
+    if not status.enabled:
+      return ""
+    phase = {'active': tr("Big model driving"), 'waiting': tr("Big model ready: disengage to switch"),
+             'reconnecting': tr("Reconnecting"), 'failed': tr("Failed"), 'preparing': tr("Preparing the model"),
+             'connecting': tr("Connecting"), 'prepared': tr("Ready")}.get(status.phase, tr("Waiting for a device"))
+    parts = [f"<b>{phase}</b>", tr("Connected") if status.present else tr("No device on the port")]
+    if status.model:
+      parts.append(status.model)
+    if status.progress and status.progress.get('msg'):
+      parts.append(str(status.progress['msg']))
+    return " · ".join(parts)
+
+  def _update_jetlink(self, offroad: bool):
+    self.jetlink_item.action_item.set_enabled(offroad)
+    index = jetlink_adapter.MODES.index(jetlink_adapter.link_mode())
+    if index < len(jetlink_adapter.PANEL_MODES):
+      self.jetlink_item.action_item.selected_button = index
+    # files and params: a couple of reads a second is plenty
+    now = time.monotonic()
+    if now - self._jetlink_status_t < 0.5:
+      return
+    self._jetlink_status_t = now
+    line = self._jetlink_line(jetlink_adapter.status())
+    if line != self._jetlink_line_shown:
+      self._jetlink_line_shown = line
+      self.jetlink_item.set_description(self._jetlink_description(line))
 
   def _update_lagd_description(self, lagd_toggle: bool):
     desc = tr("Enable this for the car to learn and adapt its steering response time. Disable to use a fixed steering response time. " +
@@ -365,6 +414,7 @@ class ModelsLayout(Widget):
       self._set_item_note(self.download_item, note)
 
     offroad = ui_state.is_offroad()
+    self._update_jetlink(offroad)
     self.small_model_item.action_item.set_enabled(offroad)
     self.big_model_item.action_item.set_enabled(offroad)
     self.small_model_item.set_description("" if offroad else tr("Only available when vehicle is off, or always offroad mode is on"))

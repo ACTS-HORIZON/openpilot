@@ -177,6 +177,43 @@ class PythonProcess(ManagerProcess):
     self.shutting_down = False
 
 
+class RestartingPythonProcess(PythonProcess):
+  """A PythonProcess that manager starts again after it dies; PythonProcess.start()
+  leaves a process that exited dead for good. For jetlinkd, which holds the USB
+  gadget for as long as the Jetlink setting is on.
+
+  One that dies within QUICK_DEATH of its start never got going (an import
+  error, a raise before its loop), so the next start waits BACKOFF, doubling to
+  BACKOFF_MAX, rather than forking manager twice a second for a whole drive."""
+  QUICK_DEATH = 10.0
+  BACKOFF = 10.0
+  BACKOFF_MAX = 300.0
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    self.started_at = 0.0
+    self.backoff = 0.0
+    self.next_start = 0.0
+
+  def start(self) -> None:
+    now = time.monotonic()
+    if self.proc is not None and self.proc.exitcode is not None:
+      if self.shutting_down:
+        pass  # manager asked for this exit: not a crash
+      elif now - self.started_at < self.QUICK_DEATH:
+        self.backoff = min(self.BACKOFF_MAX, 2 * self.backoff or self.BACKOFF)
+        self.next_start = now + self.backoff
+        cloudlog.warning(f"{self.name} died {now - self.started_at:.1f} s after it started, starting it again in {self.backoff:.0f} s")
+      else:
+        self.backoff = 0.0
+      self.stop()  # reaps it and clears proc
+    if self.proc is None:
+      if now < self.next_start:
+        return
+      self.started_at = now
+    super().start()
+
+
 class DaemonProcess(ManagerProcess):
   """Python process that has to stay running across manager restart.
   This is used for athena so you don't lose SSH access when restarting manager."""
