@@ -13,6 +13,11 @@ from openpilot.system.ui.sunnypilot.widgets.list_view import ListItemSP, dual_bu
 from opendbc.car.hyundai.values import CAR, UNSUPPORTED_LONGITUDINAL_CAR
 
 
+def wall_time() -> float:
+  """horizonpilot: wall clock on purpose, the parking unit arm must survive a power cycle."""
+  return time.time()  # noqa: TID251
+
+
 class HyundaiSettings(BrandSettings):
   def __init__(self):
     super().__init__()
@@ -62,9 +67,67 @@ class HyundaiSettings(BrandSettings):
     self.startup_button = simple_button_item_sp(lambda: tr("Startup-style Check"), callback=lambda: self._probe_command("startup"),
                                                 button_width=500)
 
-    self.items = [self.longitudinal_tuning_item, self.probe_status_item, self.probe_buttons, self.probe_stop,
+    # horizonpilot TEST: arm-for-next-start disable of the parking unit (card runs it once at the next start)
+    self.ign_arm: int | None = None
+    self.ign_status: dict | None = None
+    self.ign_status_item = ListItemSP(title=lambda: tr("Arm for Next Start (parking unit)"), description=self._ign_description)
+    self.ign_status_item.set_right_value(self._ign_right_value)
+    self.ign_buttons = dual_button_item_sp(
+      left_text=lambda: tr("Arm for next start"),
+      left_callback=self._ign_arm,
+      right_text=lambda: tr("Disarm"),
+      right_callback=self._ign_disarm,
+    )
+
+    self.items = [self.longitudinal_tuning_item, self.ign_status_item, self.ign_buttons,
+                  self.probe_status_item, self.probe_buttons, self.probe_stop,
                   self.startup_status_item, self.startup_button,
                   self.precond_status_item, self.precond_buttons, self.precond_classic_item]
+
+  def _ign_arm(self):
+    ui_state.params.put("HyundaiParkIgnArm", int(wall_time()))
+    self.precond_status_read_t = 0.
+
+  def _ign_disarm(self):
+    ui_state.params.remove("HyundaiParkIgnArm")
+    self.precond_status_read_t = 0.
+
+  def _ign_right_value(self) -> str:
+    if self.ign_arm:
+      return tr("Armed")
+    if self.probe_status is not None and self.probe_status.get("phase") == "holding":
+      return tr("Holding")
+    st = self.ign_status
+    if st is None:
+      return ""
+    if st.get("holding"):
+      return tr("Worked")
+    return tr("Refused") if st.get("ran") else tr("Not run")
+
+  def _ign_description(self) -> str:
+    lines = [tr("Sends the Ioniq 6 disable (10 03, then 28 03 01) to the parking unit once, right after the NEXT car " +
+                "start, before READY, the way the Ioniq 6 patch did. No steering frames. 1. Press Arm (car in P). " +
+                "2. Car fully off, wait for the comma to go offroad. 3. Power on WITHOUT the brake (ON, not READY), " +
+                "wait for onroad, open this screen. If it worked, the parking unit is held quiet: then brake + start " +
+                "for READY, wheel centered, hands off, and press Full Test below. Parking sensors stay off until the " +
+                "test ends or the car restarts.")]
+    if self.ign_arm:
+      lines.append(tr("ARMED: runs on the next start."))
+    probe = self.probe_status
+    if probe is not None and probe.get("phase") == "holding":
+      lines.append(tr("HOLDING: parking unit quiet for {} s, 0x165 from it last 1 s: {}, OBD port {}").format(
+        probe.get("hold_s"), probe.get("car_frames_1s"), tr("on") if probe.get("obd_on") else tr("off")))
+      if probe.get("reason"):
+        lines.append(probe.get("reason"))
+    st = self.ign_status
+    if st is not None:
+      when = time.strftime("%b %d %H:%M", time.localtime(st.get("when", 0))) if st.get("when") else "?"
+      lines.append(tr("Last run {}: {}").format(when, st.get("verdict") or "--"))
+      lines.append(tr("0x165 before: {}").format(st.get("baseline_165")))
+      for i, step in enumerate(st.get("steps") or []):
+        lines.append(f"{i + 1}. {step}")
+      lines.append(tr("Every reply from 0x7B9: {}").format("; ".join(st.get("replies") or []) or tr("none")))
+    return "\n".join(lines)
 
   def _probe_command(self, cmd: str):
     ui_state.params.put("HyundaiParkProbeCmd", cmd)
@@ -74,7 +137,7 @@ class HyundaiSettings(BrandSettings):
     st = self.probe_status
     if st is None:
       return ""
-    return {"idle": tr("Ready"), "diag": tr("Quieting"), "check": tr("Checking"), "sending": tr("Sending"),
+    return {"idle": tr("Ready"), "holding": tr("Held quiet"), "diag": tr("Quieting"), "check": tr("Checking"), "sending": tr("Sending"),
             "winding_down": tr("Ending"), "done": tr("Done"), "checked": tr("Checked"),
             "aborted": tr("Stopped"), "refused": tr("Not started")}.get(st.get("phase"), "")
 
@@ -91,7 +154,7 @@ class HyundaiSettings(BrandSettings):
                 "Parking sensors and parking assist are off during the test; everything comes back a few seconds " +
                 "after it ends, and always after you turn the car off and on.")]
     phase = st.get("phase")
-    if phase in ("refused", "aborted") and st.get("reason"):
+    if phase in ("refused", "aborted", "holding") and st.get("reason"):
       lines.append(tr("Reason: {}").format(st.get("reason")))
     diag = self.probe_diag or "7B1 (default)"
     lines.append(tr("Parking unit address {}: {}").format(diag, "; ".join(st.get("diag_log") or []) or "--"))
@@ -228,9 +291,15 @@ class HyundaiSettings(BrandSettings):
       self.probe_status = None if ui_state.is_offroad() else ui_state.params.get("HyundaiParkProbeStatus")
       self.startup_status = None if ui_state.is_offroad() else ui_state.params.get("HyundaiParkStartupStatus")
       self.probe_diag = ui_state.params.get("HyundaiParkProbeDiag") or ""
+      self.ign_arm = ui_state.params.get("HyundaiParkIgnArm")
+      self.ign_status = ui_state.params.get("HyundaiParkIgnStatus")
       self.precond_frame_format = ui_state.params.get("HyundaiPrecondFrameFormat")
       self.precond_classic_item.action_item.set_state(ui_state.params.get_bool("HyundaiPrecondClassicCan"))
 
+    self.ign_status_item.set_visible(self.precond_available)
+    self.ign_status_item.show_description(True)
+    self.ign_buttons.set_visible(self.precond_available)
+    self.ign_buttons.action_item.right_button.set_enabled(bool(self.ign_arm))
     self.probe_status_item.set_visible(self.precond_available)
     self.probe_status_item.show_description(True)
     self.probe_buttons.set_visible(self.precond_available)

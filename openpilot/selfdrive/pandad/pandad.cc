@@ -427,6 +427,10 @@ void process_park_probe_obd(Panda *panda, bool engaged, bool is_onroad) {
 
   const bool want = is_onroad && !engaged && params.getBool("HyundaiParkProbeObd");
   if (want && (!obd_on || ++resend >= 10)) {
+    // Bus 1 keeps the harness's CAN-FD setting (canfd_auto latched FD + BRS from the harness traffic), so frames to
+    // the parking unit went out as CAN-FD on the OBD port, which it never ACKed (TX errors 4 -> 132, no reply).
+    // With canfd_auto off the panda sends each frame as its header says: classic, like the startup query.
+    panda->set_can_fd_auto(1, false);
     panda->set_obd_can(true);
     resend = 0;
     if (!obd_on) {
@@ -436,6 +440,7 @@ void process_park_probe_obd(Panda *panda, bool engaged, bool is_onroad) {
     }
   } else if (!want && obd_on) {
     panda->set_obd_can(false);
+    panda->set_can_fd_auto(1, true);
     obd_on = false;
     params.putBool("HyundaiParkProbeObdOn", false);
     LOGW("park probe: panda bus 1 back on the harness");

@@ -27,8 +27,15 @@ from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfac
 from openpilot.sunnypilot.selfdrive.car.hyundai_precond import PrecondRequester
 from openpilot.sunnypilot.selfdrive.car.hyundai_park_probe import ParkProbe
 from openpilot.sunnypilot.selfdrive.car.hyundai_park_startup_check import RUNNING as STARTUP_RUNNING, StartupCheck
+from openpilot.sunnypilot.selfdrive.car.hyundai_park_ign_disable import IgnDisable, arm_is_fresh, set_mux_with_timeout
 
 REPLAY = "REPLAY" in os.environ
+
+
+def wall_time() -> float:
+  """horizonpilot: wall clock on purpose, the parking unit arm must survive a power cycle."""
+  return time.time()  # noqa: TID251
+
 
 EventName = log.OnroadEvent.EventName
 
@@ -293,6 +300,8 @@ class Car:
     """control update loop, driven by carControl"""
 
     if not self.initialized_prev:
+      # horizonpilot TEST: armed parking unit disable, at the Ioniq 6 patch's spot (still ELM327 mode, before READY)
+      self.park_ign_disable(CS)
       # Initialize CarInterface, once controls are ready
       # TODO: this can make us miss at least a few cycles when doing an ECU knockout
       self.CI.init(self.CP, self.CP_SP, *self.can_callbacks)
@@ -314,7 +323,7 @@ class Car:
       # horizonpilot TEST: parking-assist steering probe (UDS frames, then 0x165 / 0x16A at 50 Hz while sending)
       park_probe_cmd, self.park_probe_cmd = self.park_probe_cmd, None
       if park_probe_cmd is not None:
-        probe_running = self.park_probe.phase in ("diag", "check", "sending", "winding_down")
+        probe_running = self.park_probe.phase in ("diag", "check", "sending", "winding_down", "holding")
         startup_running = self.startup_check.phase in STARTUP_RUNNING
         if park_probe_cmd[0] == "stop":
           self.startup_check.command("stop", now_nanos)
@@ -331,6 +340,30 @@ class Car:
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
+
+  def park_ign_disable(self, CS) -> None:
+    """One shot, armed from Settings > Vehicle (HyundaiParkIgnArm). See hyundai_park_ign_disable.py."""
+    if not self.park_probe.available:
+      return
+    arm = self.params.get("HyundaiParkIgnArm")
+    if arm is None:
+      return
+    self.params.remove("HyundaiParkIgnArm")
+    if not arm_is_fresh(arm, wall_time()):
+      cloudlog.warning(f"park ign disable: stale arm {arm}, ignored")
+      return
+    can_recv, can_send = self.can_callbacks
+    try:
+      res = IgnDisable(can_recv, can_send, set_mux_with_timeout(self.params), self.park_probe.bus).run(CS.gearShifter, CS.vEgo)
+    except Exception as e:
+      cloudlog.exception("park ign disable failed")
+      res = {"ran": True, "holding": False, "verdict": f"error: {e}", "steps": [], "replies": []}
+      set_mux_with_timeout(self.params)(False, 2.0)
+    res["when"] = int(wall_time())
+    self.params.put("HyundaiParkIgnStatus", res)
+    cloudlog.event("park ign disable", **res)
+    if res["holding"]:
+      self.park_probe.hold(int(time.monotonic() * 1e9))
 
   def step(self):
     CS, CS_SP, RD = self.state_update()
@@ -405,7 +438,7 @@ class Car:
             cloudlog.event("park startup check status", **st)
           self.startup_status_last_put = now
 
-        running = self.park_probe.phase in ("diag", "check", "sending", "winding_down")
+        running = self.park_probe.phase in ("diag", "check", "sending", "winding_down", "holding")
         if self.park_probe.changed or (running and now - self.park_probe_status_last_put > 0.25) or \
            now - self.park_probe_status_last_put > 2.0:
           st = self.park_probe.status()

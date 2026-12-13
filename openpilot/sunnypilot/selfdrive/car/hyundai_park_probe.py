@@ -70,6 +70,7 @@ TESTER_PRESENT_S = 1.0
 WIND_DOWN_READY_S = 0.3
 WIND_DOWN_IDLE_S = 0.2
 CAR_FRAMES_ABORT = 5      # parking ECU frames seen while we send -> it woke up, stop
+HOLD_MAX_S = 600.         # the startup hold lets the unit go after this
 
 # Frame bodies copied from route 00000238--b9a422cad3 (bytes 0-1 checksum, byte 2 counter are filled in).
 # SPAS1: b3 0x48 idle / 0x4B parking system on, b11 bits 2-4 state, b12-13 angle (0.1 deg, signed, + = left), b14 0x02
@@ -186,6 +187,8 @@ class ParkProbe:
     self.obd_ready_ns = 0
     self.replies: list[str] = []    # every frame from the unit's reply address, raw
 
+    self.hold_start_ns = 0
+    self.from_hold = False
     self.send_start_ns = 0
     self.send_frame0 = 0
     self.wind_down_ns = 0
@@ -268,11 +271,12 @@ class ParkProbe:
     if not self.available:
       return False
     if cmd == "stop":
-      if self.phase in ("diag", "check", "sending"):
+      if self.phase in ("diag", "check", "sending", "holding"):
         self._abort("stopped by you", now_nanos)
       return True
     if cmd not in ("check", "start") or self.phase in ("diag", "check", "sending", "winding_down"):
       return False
+    from_hold = self.phase == "holding"
 
     blockers = self._blockers()
     if cmd == "start" and abs(self.cs_angle) > MAX_START_ANGLE:
@@ -281,11 +285,30 @@ class ParkProbe:
     if isinstance(parsed, str):
       blockers.append(f"diag setting: {parsed}")
     if blockers:
+      if from_hold:
+        self.reason = f"Full Test not started: {', '.join(blockers)} (still holding)"
+        self.changed = True
+        return False
       self.phase, self.mode, self.reason = "refused", cmd, ", ".join(blockers)
       self.changed = True
       return False
 
+    if from_hold:
+      # already quiet: straight to the 1 s count, then sending. Tester present keeps going.
+      self.mode, self.reason = cmd, ""
+      self.car_frames_check, self.car_frames_before = None, sum(self._car_1s)
+      self.tx_echoed = {SPAS1_ADDR: 0, SPAS2_ADDR: 0, "uds": 0}
+      self.mdps_changes, self.mdps_max, self.handshake_ns, self.t5 = [], 0, 0, None
+      self.max_angle_move, self.last = 0., {}
+      self.a0 = self.cs_angle
+      self.counting, self.car_frames = False, 0
+      self.diag_log.append(f"{cmd} from the hold")
+      self.from_hold = True
+      self._set_phase("check", now_nanos)
+      return True
+
     self.diag_addr, forced_path = parsed
+    self.from_hold = False
     self.diag_paths = [forced_path] if forced_path is not None else list(DIAG_PATHS)
     self.mode, self.reason = cmd, ""
     self.diag_bus, self.diag_obd, self.diag_log, self.silenced = None, False, [], False
@@ -299,6 +322,22 @@ class ParkProbe:
     self.bus_idx, self.tries, self.reply, self.next_tx_ns = 0, 0, None, now_nanos
     self._set_phase("diag", now_nanos)
     return True
+
+  def hold(self, now_nanos: int, addr: int = DEFAULT_DIAG_ADDR) -> None:
+    """The startup disable (hyundai_park_ign_disable) quieted the parking unit through the OBD port: keep it quiet
+    (3E 80 every second, OBD port via pandad) until a Full Test, Stop, leaving P / moving, the unit waking up by
+    itself, or HOLD_MAX_S. Then the usual end logic wakes it (10 01)."""
+    if not self.available:
+      return
+    self.diag_addr, self.diag_bus, self.diag_obd = addr, 1, True
+    self.diag_paths, self.bus_idx = [(1, True)], 0
+    self.diag_log = ["quieted at startup (before READY), holding"]
+    self.silenced, self.want_obd = True, True
+    self.mode, self.reason, self.replies = "hold", "", []
+    self.next_tx_ns = now_nanos
+    self.hold_start_ns = now_nanos
+    self.counting, self.car_frames = True, 0
+    self._set_phase("holding", now_nanos)
 
   def _set_phase(self, phase: str, now_nanos: int) -> None:
     self.phase = phase
@@ -341,6 +380,9 @@ class ParkProbe:
       if blockers and self.phase in ("diag", "check", "sending"):
         self._abort(", ".join(blockers), now_nanos)
 
+    if self.phase == "holding":
+      self._update_hold(now_nanos)
+
     if self.phase == "diag":
       out += self._update_diag(now_nanos)
     elif self.phase == "check":
@@ -350,10 +392,13 @@ class ParkProbe:
     elif self.phase == "winding_down":
       out += self._update_wind_down(now_nanos)
 
-    # keep the parking ECU quiet while we need it quiet
-    if self.silenced and self.phase in ("check", "sending", "winding_down") and now_nanos >= self.next_tx_ns:
-      out.append(uds_frame(self.diag_addr, self.diag_bus, UDS_TESTER_PRESENT))
-      self.next_tx_ns = now_nanos + int(TESTER_PRESENT_S * 1e9)
+    # keep the parking ECU quiet while we need it quiet (through the OBD port only once pandad says it is on)
+    if self.silenced and self.phase in ("check", "sending", "winding_down", "holding") and now_nanos >= self.next_tx_ns:
+      if self.diag_obd and not self.obd_on:
+        self.next_tx_ns = now_nanos  # send the moment it is on
+      else:
+        out.append(uds_frame(self.diag_addr, self.diag_bus, UDS_TESTER_PRESENT))
+        self.next_tx_ns = now_nanos + int(TESTER_PRESENT_S * 1e9)
 
     # done, checked or aborted with the parking ECU silenced: wake it now
     if self.silenced and self.phase in ("done", "checked", "aborted"):
@@ -365,7 +410,7 @@ class ParkProbe:
 
     # give bus 1 back to the harness once nothing more goes to the unit through the OBD port
     if self.want_obd and not self.silenced and now_nanos >= self.obd_release_ns and \
-       (self.phase not in ("diag", "check", "sending", "winding_down")):
+       (self.phase not in ("diag", "check", "sending", "winding_down", "holding")):
       self.want_obd = False
       self.changed = True
     return out
@@ -449,6 +494,16 @@ class ParkProbe:
     self.next_tx_ns = now_nanos + int(DIAG_REPLY_TIMEOUT_S * 1e9)
     return [uds_frame(self.diag_addr, bus, UDS_EXT_SESSION)]
 
+  def _update_hold(self, now_nanos: int) -> None:
+    t = (now_nanos - self.hold_start_ns) / 1e9
+    blockers = [b for b in self._blockers() if b != "hands on wheel"]
+    if blockers:
+      self._abort(f"hold ended: {', '.join(blockers)}", now_nanos)
+    elif self.car_frames >= CAR_FRAMES_ABORT:
+      self._abort(f"hold ended: parking unit started sending again by itself after {t:.1f} s", now_nanos)
+    elif t > HOLD_MAX_S:
+      self._abort(f"hold ended after {HOLD_MAX_S / 60:.0f} min", now_nanos)
+
   def _update_check(self, now_nanos: int) -> list[CanData]:
     t = (now_nanos - self.phase_start_ns) / 1e9
     if t < CHECK_SETTLE_S:
@@ -464,7 +519,8 @@ class ParkProbe:
     self.changed = True
     if self.car_frames_check > 0:
       self.end_phase = "aborted"
-      self.reason = f"parking unit still sent {self.car_frames_check} frames in 1 s after 28 83 01, nothing sent"
+      how = "while held quiet since startup" if self.from_hold else "after 28 83 01"
+      self.reason = f"parking unit still sent {self.car_frames_check} frames in 1 s {how}, nothing sent"
       self._set_phase("aborted", now_nanos)
       return []
     if self.mode == "check":
@@ -554,6 +610,7 @@ class ParkProbe:
       "obd_wanted": self.want_obd,
       "obd_on": self.obd_on,
       "diag_log": self.diag_log[-5:],
+      "hold_s": round((self.now_ns - self.hold_start_ns) / 1e9, 0) if self.phase == "holding" else None,
       "replies": self.replies,
       "bus1_frames_1s": sum(self._bus1_1s),
       "silenced": self.silenced,
