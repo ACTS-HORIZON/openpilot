@@ -72,3 +72,14 @@ harness. openpilot's own startup query showed that pattern: harness bus 1 went q
 bus 1 on the OBD port): tester present, `10 03`, and if that answers, `28 83 01` with a 0x165 count, then `10 01`.
 Car on, in P. On the comma:
 `tmux kill-session -t comma; cd /data/openpilot; PYTHONPATH=/data/openpilot python3 tools/horizon/park_probe_obd_test.py; sudo reboot`
+
+## Startup-style Check (button, no SSH)
+Route 0000023f showed the OBD switch works (bus 1 car frames dropped to 0) but the unit stayed silent to `10 03`,
+while the startup query on the same drive got answers to `3E 00` and `22 F100`. The button
+**Settings > Vehicle > Startup-style Check** runs the SSH script's steps from inside openpilot: card asks pandad for
+the startup query's own mode (ELM327 safety, bus 1 on the OBD port, relay open; `HyundaiParkProbeElm` /
+`HyundaiParkProbeElmOn`), then 1 s baseline, `02 3E 00`, `02 10 03` (two tries), and if `50 03`: `03 28 83 01`, 3 s of
+0x165 counts with `3E 80`, `02 10 01`, 2 s count. If no `50 03`, one `10 03` on bus 0. Then pandad puts the car's
+safety mode back. Results (steps, every 0x7B9 reply, verdict) go to `HyundaiParkStartupStatus` and the screen.
+Car in P only; leaving P stops it (waking the unit first). No steering frames. openpilot may show a "controls
+mismatch" or CAN alert while it runs. A car restart clears everything if anything looks off afterwards.

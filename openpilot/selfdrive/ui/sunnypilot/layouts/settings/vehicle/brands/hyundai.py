@@ -55,7 +55,15 @@ class HyundaiSettings(BrandSettings):
     )
     self.probe_stop = simple_button_item_sp(lambda: tr("Stop"), callback=lambda: self._probe_command("stop"))
 
+    # horizonpilot TEST: startup-style check of the parking unit, in the startup query's OBD mode. Writes HyundaiParkStartupStatus
+    self.startup_status: dict | None = None
+    self.startup_status_item = ListItemSP(title=lambda: tr("Startup-style Check (parking unit)"), description=self._startup_description)
+    self.startup_status_item.set_right_value(self._startup_right_value)
+    self.startup_button = simple_button_item_sp(lambda: tr("Startup-style Check"), callback=lambda: self._probe_command("startup"),
+                                                button_width=500)
+
     self.items = [self.longitudinal_tuning_item, self.probe_status_item, self.probe_buttons, self.probe_stop,
+                  self.startup_status_item, self.startup_button,
                   self.precond_status_item, self.precond_buttons, self.precond_classic_item]
 
   def _probe_command(self, cmd: str):
@@ -106,6 +114,36 @@ class HyundaiSettings(BrandSettings):
       st.get("tx_spas1"), st.get("tx_spas2"), st.get("tx_uds")))
     if phase in ("sending", "done") and not st.get("tx_spas1") and (st.get("t") or 0) > 1.0:
       lines.append(tr("WARNING: nothing transmitted. Panda blocked it or has old firmware."))
+    return "\n".join(lines)
+
+  def _startup_right_value(self) -> str:
+    st = self.startup_status
+    if st is None:
+      return ""
+    phase = st.get("phase")
+    if phase in ("switching", "settle", "baseline", "tp", "ext", "bus0", "quiet", "wake"):
+      return tr("Running")
+    return {"idle": tr("Ready"), "releasing": tr("Ending"), "done": tr("Done"), "aborted": tr("Stopped"),
+            "refused": tr("Not started")}.get(phase, "")
+
+  def _startup_description(self) -> str:
+    st = self.startup_status
+    if st is None:
+      if ui_state.is_offroad():
+        return tr("Turn the car on and wait for onroad.")
+      return tr("Waiting for car...")
+    lines = [tr("Car in P. Talks to the parking unit the way openpilot does at startup (tester present, then 10 03) and, " +
+                "if it answers, quiets it for 3 s and wakes it. No steering frames. Takes about 8 s. openpilot may " +
+                "show an alert while it runs; it clears when the check ends. Screenshot this when it says Done.")]
+    if st.get("reason"):
+      lines.append(tr("Reason: {}").format(st.get("reason")))
+    if st.get("verdict"):
+      lines.append(tr("VERDICT: {}").format(st.get("verdict")))
+    for i, step in enumerate(st.get("steps") or []):
+      lines.append(f"{i + 1}. {step}")
+    lines.append(tr("Startup mode: {}   frames sent (panda confirmed): OBD {}  bus 0 {}   time {} s").format(
+      tr("on") if st.get("elm_on") else tr("off"), st.get("sent_obd"), st.get("sent_bus0"), st.get("t")))
+    lines.append(tr("Every reply from 0x7B9: {}").format("; ".join(st.get("replies") or []) or tr("none")))
     return "\n".join(lines)
 
   def _precond_command(self, cmd: str):
@@ -186,6 +224,7 @@ class HyundaiSettings(BrandSettings):
       self.precond_status_read_t = time.monotonic()
       self.precond_status = None if ui_state.is_offroad() else ui_state.params.get("HyundaiPrecondStatus")
       self.probe_status = None if ui_state.is_offroad() else ui_state.params.get("HyundaiParkProbeStatus")
+      self.startup_status = None if ui_state.is_offroad() else ui_state.params.get("HyundaiParkStartupStatus")
       self.probe_diag = ui_state.params.get("HyundaiParkProbeDiag") or ""
       self.precond_frame_format = ui_state.params.get("HyundaiPrecondFrameFormat")
       self.precond_classic_item.action_item.set_state(ui_state.params.get_bool("HyundaiPrecondClassicCan"))
@@ -197,6 +236,10 @@ class HyundaiSettings(BrandSettings):
     self.probe_buttons.action_item.left_button.set_enabled(probe_ready)
     self.probe_buttons.action_item.right_button.set_enabled(probe_ready)
     self.probe_stop.set_visible(self.precond_available)
+    self.startup_status_item.set_visible(self.precond_available)
+    self.startup_status_item.show_description(True)
+    self.startup_button.set_visible(self.precond_available)
+    self.startup_button.action_item.set_enabled(self.startup_status is not None)
 
     self.precond_status_item.set_visible(self.precond_available)
     self.precond_status_item.show_description(True)

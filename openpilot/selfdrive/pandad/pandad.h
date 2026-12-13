@@ -20,6 +20,9 @@ public:
   PandaSafety(Panda *panda) : panda_(panda) {}
   void configureSafetyMode(bool is_onroad);
   bool getOffroadMode();
+  // horizonpilot TEST: startup-style OBD check. on: ELM327 safety with bus 1 on the OBD port, exactly the mode the
+  // startup firmware query uses. off: the next configureSafetyMode() puts the car's own safety model back.
+  void setParkProbeElm(bool on);
 
 private:
   void updateMultiplexingMode();

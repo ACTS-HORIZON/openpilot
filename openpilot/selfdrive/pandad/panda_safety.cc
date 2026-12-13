@@ -82,3 +82,11 @@ bool PandaSafety::getOffroadMode() {
   auto offroad_mode = params_.getBool("OffroadMode");
   return offroad_mode;
 }
+
+void PandaSafety::setParkProbeElm(bool on) {
+  if (on) {
+    panda_->set_safety_model(cereal::CarParams::SafetyModel::ELM327, 0U);
+  } else {
+    safety_configured_ = false;
+  }
+}

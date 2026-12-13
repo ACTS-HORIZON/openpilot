@@ -250,6 +250,9 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"HyundaiParkProbeStatus", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, JSON}},  // horizonpilot TEST: written by card
     {"HyundaiParkProbeDiag", {PERSISTENT, STRING}},  // horizonpilot TEST: parking ECU diag address, "7B1", or forced path "obd:7B1" / "0:7B1" / "1:7B1"
     {"HyundaiParkProbeObd", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, BOOL}},  // horizonpilot TEST: card asks pandad for bus 1 on the OBD port
+    {"HyundaiParkProbeElm", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, BOOL}},  // horizonpilot TEST: card asks pandad for the startup query's ELM327 / OBD mode
+    {"HyundaiParkProbeElmOn", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, BOOL}},  // horizonpilot TEST: pandad says the ELM327 / OBD mode is on
+    {"HyundaiParkStartupStatus", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, JSON}},  // horizonpilot TEST: startup-style check results, written by card
     {"HyundaiParkProbeObdOn", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, BOOL}},  // horizonpilot TEST: pandad says bus 1 is on the OBD port
     {"SubaruStopAndGo", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"SubaruStopAndGoManualParkingBrake", {PERSISTENT | BACKUP, BOOL, "0"}},

@@ -442,6 +442,28 @@ void process_park_probe_obd(Panda *panda, bool engaged, bool is_onroad) {
   }
 }
 
+// horizonpilot TEST: startup-style check of the parking unit. card asks with HyundaiParkProbeElm (parked, not
+// engaged); the panda then runs the ELM327 safety mode with bus 1 on the OBD port, the same mode the startup
+// firmware query talks to the car in, and the relay is open like at startup. When card lets go, or openpilot
+// engages, or the car goes offroad, the car's own safety model goes back on (the next configureSafetyMode call).
+void process_park_probe_elm(PandaSafety &panda_safety, bool engaged, bool is_onroad) {
+  static Params params;
+  static bool elm_on = false;
+
+  const bool want = is_onroad && !engaged && params.getBool("HyundaiParkProbeElm");
+  if (want && !elm_on) {
+    panda_safety.setParkProbeElm(true);
+    elm_on = true;
+    params.putBool("HyundaiParkProbeElmOn", true);
+    LOGW("park probe: startup-style check, ELM327 safety with bus 1 on the OBD port");
+  } else if (!want && elm_on) {
+    panda_safety.setParkProbeElm(false);
+    elm_on = false;
+    params.putBool("HyundaiParkProbeElmOn", false);
+    LOGW("park probe: startup-style check over, car safety model goes back on");
+  }
+}
+
 void pandad_run(Panda *panda) {
   const bool no_fan_control = getenv("NO_FAN_CONTROL") != nullptr;
   const bool spoofing_started = getenv("STARTED") != nullptr;
@@ -480,6 +502,7 @@ void pandad_run(Panda *panda) {
       process_panda_state(panda, &pm, engaged, engaged_mads, is_onroad, spoofing_started, always_offroad);
       panda_safety.configureSafetyMode(is_onroad);
       process_park_probe_obd(panda, engaged || engaged_mads, is_onroad);
+      process_park_probe_elm(panda_safety, engaged || engaged_mads, is_onroad);
     }
 
     // Send out peripheralState at 2Hz
