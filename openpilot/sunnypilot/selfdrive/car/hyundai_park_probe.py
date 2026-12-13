@@ -8,8 +8,12 @@ SPAS2 0x16A), the way it follows the parking ECU during Remote Smart Parking / p
 The parking ECU sends 0x165 / 0x16A itself at 50 Hz on E-CAN (bus 0), so it has to be quiet first, or the EPS
 would see two senders. This is the same trick upstream opendbc uses (CANFD_ENABLE_BLINKERS): UDS extended session
 (10 03), then "disable rx and tx, no reply" (28 83 01), then tester present (3E 80) to keep it that way. On the
-GV60 the parking ECU never answered the boot firmware query, so its address comes from a setting
-(HyundaiParkProbeDiag, default 7B1) and both buses 1 and 0 are tried.
+GV60 the parking ECU (0x7B1 -> 0x7B9) answers diagnostics only through the OBD port: in route 0000021f's boot
+query it replied to tester present and to 22 F100 (with "not supported") only while bus 1 was switched to the OBD
+port, never on bus 0 or harness bus 1. So the probe first asks pandad to put panda bus 1 on the OBD port
+(HyundaiParkProbeObd; pandad answers in HyundaiParkProbeObdOn), talks to the unit there, keeps it there for tester
+present during the whole test, and switches back after waking the unit. Bus 0 is tried next if the OBD path gets
+no answer. The address comes from a setting (HyundaiParkProbeDiag, default 7B1).
 
 Started by writing HyundaiParkProbeCmd ("check", "start" or "stop"), from Settings > Vehicle or over SSH.
 card consumes it and writes HyundaiParkProbeStatus.
@@ -42,7 +46,11 @@ MDPS_ADDR = 0xEA
 
 DEFAULT_DIAG_ADDR = 0x7B1
 DIAG_ADDR_MIN, DIAG_ADDR_MAX = 0x780, 0x7BF  # panda allows UDS only here
-DIAG_BUS_ORDER = (1, 0)                      # 1 = the path the EPS answers firmware queries on, 0 = E-CAN
+# Diag paths tried in order: (panda bus, bus 1 switched to the OBD port). The unit answered only on the OBD port.
+DIAG_PATHS = ((1, True), (0, False))
+OBD_CONFIRM_S = 2.0       # wait this long for pandad to say bus 1 is on the OBD port
+OBD_SETTLE_S = 0.2        # then this long before the first frame
+OBD_RELEASE_S = 0.5       # keep the OBD port this long after the last frame to the unit (10 01)
 
 UDS_EXT_SESSION = b"\x02\x10\x03"
 UDS_DEFAULT_SESSION = b"\x02\x10\x01"
@@ -103,24 +111,30 @@ def schedule_at(t: float) -> tuple[str, int, float]:
   return "end", 3, 0.
 
 
-def parse_diag_setting(raw) -> tuple[int, int | None] | str:
-  """'7B1', '0x7b1' or '1:7B1' (force bus 1) -> (addr, bus or None). A string means it is not valid."""
+def path_name(path: tuple[int, bool]) -> str:
+  return "the OBD port" if path[1] else f"bus {path[0]}"
+
+
+def parse_diag_setting(raw) -> tuple[int, tuple[int, bool] | None] | str:
+  """'7B1' or '0x7b1' (try every path), 'obd:7B1', '0:7B1' or '1:7B1' (only that path; 1 = harness bus 1)
+  -> (addr, path or None). A string means it is not valid."""
   s = (raw or "").strip().lower() if isinstance(raw, str) else (raw.decode().strip().lower() if raw else "")
   if not s:
     return DEFAULT_DIAG_ADDR, None
-  bus = None
+  path = None
   if ":" in s:
     b, s = s.split(":", 1)
-    if b.strip() not in ("0", "1"):
-      return f"bus '{b}' must be 0 or 1"
-    bus = int(b)
+    b = b.strip()
+    if b not in ("0", "1", "obd"):
+      return f"path '{b}' must be obd, 0 or 1"
+    path = (1, True) if b == "obd" else (int(b), False)
   try:
     addr = int(s.strip(), 16)
   except ValueError:
     return f"address '{s}' is not hex"
   if not DIAG_ADDR_MIN <= addr <= DIAG_ADDR_MAX:
     return f"address {addr:#x} is outside 0x780-0x7BF"
-  return addr, bus
+  return addr, path
 
 
 def park_probe_available(CP, CP_SP) -> bool:
@@ -142,8 +156,14 @@ class ParkProbe:
     self.mode = ""            # "check" or "start"
     self.reason = ""
     self.diag_addr = DEFAULT_DIAG_ADDR
-    self.diag_buses: list[int] = []
+    self.diag_paths: list[tuple[int, bool]] = []
     self.diag_bus: int | None = None  # the bus the parking ECU answered on
+    self.diag_obd = False             # it answered through the OBD port
+    self.want_obd = False             # card mirrors this to HyundaiParkProbeObd for pandad
+    self.obd_on = False               # card mirrors HyundaiParkProbeObdOn (pandad) into this
+    self.obd_since_ns = 0             # when we asked for the OBD port / when it was confirmed
+    self.obd_confirmed_ns = 0
+    self.obd_release_ns = 0
     self.diag_log: list[str] = []
     self.silenced = False
     self.frame = 0
@@ -209,7 +229,7 @@ class ParkProbe:
             self.mdps_state = st
             self.changed = True
         elif addr == reply_addr and src in (0, 1) and len(dat) >= 4:
-          if self.phase == "diag" and self.bus_idx < len(self.diag_buses) and src == self.diag_buses[self.bus_idx]:
+          if self.phase == "diag" and self.bus_idx < len(self.diag_paths) and src == self.diag_paths[self.bus_idx][0]:
             if dat[1] == 0x50 and dat[2] == 0x03:
               self.reply = "ok"
             elif dat[1] == 0x7F and dat[2] == 0x10:
@@ -255,10 +275,11 @@ class ParkProbe:
       self.changed = True
       return False
 
-    self.diag_addr, forced_bus = parsed
-    self.diag_buses = [forced_bus] if forced_bus is not None else list(DIAG_BUS_ORDER)
+    self.diag_addr, forced_path = parsed
+    self.diag_paths = [forced_path] if forced_path is not None else list(DIAG_PATHS)
     self.mode, self.reason = cmd, ""
-    self.diag_bus, self.diag_log, self.silenced = None, [], False
+    self.diag_bus, self.diag_obd, self.diag_log, self.silenced = None, False, [], False
+    self.obd_since_ns, self.obd_confirmed_ns, self.obd_release_ns = 0, 0, 0
     self.car_frames_check, self.car_frames_before = None, sum(self._car_1s)
     self.tx_echoed = {SPAS1_ADDR: 0, SPAS2_ADDR: 0, "uds": 0}
     self.mdps_changes, self.mdps_max, self.handshake_ns, self.t5 = [], 0, 0, None
@@ -326,15 +347,63 @@ class ParkProbe:
       out.append(uds_frame(self.diag_addr, self.diag_bus, UDS_DEFAULT_SESSION))
       self.silenced = False
       self.diag_log.append("woke parking unit (10 01)")
+      self.obd_release_ns = now_nanos + int(OBD_RELEASE_S * 1e9)
+      self.changed = True
+
+    # give bus 1 back to the harness once nothing more goes to the unit through the OBD port
+    if self.want_obd and not self.silenced and now_nanos >= self.obd_release_ns and \
+       (self.phase not in ("diag", "check", "sending", "winding_down")):
+      self.want_obd = False
       self.changed = True
     return out
 
+  def _next_path(self, now_nanos: int) -> bool:
+    """Move to the next diag path. False when there is none left (the probe has ended)."""
+    self.bus_idx += 1
+    self.tries, self.reply = 0, None
+    self.obd_since_ns, self.obd_confirmed_ns = 0, 0
+    if self.bus_idx < len(self.diag_paths) and not self.diag_paths[self.bus_idx][1]:
+      self.want_obd = False
+    if self.bus_idx >= len(self.diag_paths):
+      paths = " or ".join(path_name(p) for p in self.diag_paths)
+      self.end_phase = "aborted"
+      self.reason = f"parking unit did not answer at {self.diag_addr:#x} on {paths}, nothing sent"
+      self._set_phase("aborted", now_nanos)
+      return False
+    self.next_tx_ns = now_nanos
+    return True
+
+  def _obd_ready(self, now_nanos: int) -> bool | None:
+    """For an OBD path: True once bus 1 is on the OBD port and settled, None while waiting, False on timeout."""
+    self.want_obd = True
+    if not self.obd_since_ns:
+      self.obd_since_ns = now_nanos
+      self.changed = True
+    if not self.obd_on:
+      self.obd_confirmed_ns = 0
+      if now_nanos - self.obd_since_ns > OBD_CONFIRM_S * 1e9:
+        return False
+      return None
+    if not self.obd_confirmed_ns:
+      self.obd_confirmed_ns = now_nanos
+      self.diag_log.append(f"bus 1 on the OBD port after {(now_nanos - self.obd_since_ns) / 1e9:.1f}s")
+    return True if now_nanos - self.obd_confirmed_ns >= OBD_SETTLE_S * 1e9 else None
+
   def _update_diag(self, now_nanos: int) -> list[CanData]:
-    bus = self.diag_buses[self.bus_idx]
+    bus, obd = self.diag_paths[self.bus_idx]
+    if obd and self.reply is None:
+      ready = self._obd_ready(now_nanos)
+      if ready is False:
+        self.diag_log.append("pandad never put bus 1 on the OBD port (needs this branch's pandad)")
+        if not self._next_path(now_nanos):
+          return []
+        return self._update_diag(now_nanos)
+      if ready is None:
+        return []
     if self.reply == "ok":
-      self.diag_bus = bus
+      self.diag_bus, self.diag_obd = bus, obd
       self.silenced = True
-      self.diag_log.append(f"{self.diag_addr:#x} on bus {bus} answered 10 03, sent 28 83 01")
+      self.diag_log.append(f"{self.diag_addr:#x} on {path_name((bus, obd))} answered 10 03, sent 28 83 01")
       self.counting, self.car_frames = False, 0
       self.next_tx_ns = now_nanos + int(TESTER_PRESENT_S * 1e9)
       self._set_phase("check", now_nanos)
@@ -345,22 +414,16 @@ class ParkProbe:
       return []
     refused = self.reply is not None
     if refused:
-      self.diag_log.append(f"{self.diag_addr:#x} on bus {bus}: {self.reply}")
+      self.diag_log.append(f"{self.diag_addr:#x} on {path_name((bus, obd))}: {self.reply}")
       self.reply = None
     elif now_nanos < self.next_tx_ns:
       return []
     if refused or self.tries >= DIAG_TRIES_PER_BUS:
       if not refused:
-        self.diag_log.append(f"{self.diag_addr:#x} on bus {bus}: no answer")
-      self.bus_idx += 1
-      self.tries = 0
-      if self.bus_idx >= len(self.diag_buses):
-        buses = " or ".join(str(b) for b in self.diag_buses)
-        self.end_phase = "aborted"
-        self.reason = f"parking unit did not answer at {self.diag_addr:#x} on bus {buses}, nothing sent"
-        self._set_phase("aborted", now_nanos)
+        self.diag_log.append(f"{self.diag_addr:#x} on {path_name((bus, obd))}: no answer")
+      if not self._next_path(now_nanos):
         return []
-      bus = self.diag_buses[self.bus_idx]
+      return self._update_diag(now_nanos)
     self.tries += 1
     self.next_tx_ns = now_nanos + int(DIAG_REPLY_TIMEOUT_S * 1e9)
     return [uds_frame(self.diag_addr, bus, UDS_EXT_SESSION)]
@@ -466,7 +529,10 @@ class ParkProbe:
       **self.last,
       "diag_addr": f"{self.diag_addr:#x}",
       "diag_bus": self.diag_bus,
-      "diag_log": self.diag_log[-4:],
+      "diag_obd": self.diag_obd,
+      "obd_wanted": self.want_obd,
+      "obd_on": self.obd_on,
+      "diag_log": self.diag_log[-5:],
       "silenced": self.silenced,
       "car_frames_1s": sum(self._car_1s),
       "car_frames_before": self.car_frames_before,

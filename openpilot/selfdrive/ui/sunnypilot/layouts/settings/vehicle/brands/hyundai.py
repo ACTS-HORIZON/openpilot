@@ -79,6 +79,7 @@ class HyundaiSettings(BrandSettings):
     lines = [tr("Car in P, foot on the brake, hands OFF the wheel, wheel near center. Quiet Check Only: silences the " +
                 "parking unit, counts its frames for 1 s, wakes it. Full Test: the same, then sends the parking " +
                 "steering frames for ~18 s (+5 deg, back, -5 deg, back). Touching the wheel or leaving P stops it. " +
+                "The comma talks to the parking unit through the OBD port during the test. " +
                 "Parking sensors and parking assist are off during the test; everything comes back a few seconds " +
                 "after it ends, and always after you turn the car off and on.")]
     phase = st.get("phase")
@@ -86,6 +87,8 @@ class HyundaiSettings(BrandSettings):
       lines.append(tr("Reason: {}").format(st.get("reason")))
     diag = self.probe_diag or "7B1 (default)"
     lines.append(tr("Parking unit address {}: {}").format(diag, "; ".join(st.get("diag_log") or []) or "--"))
+    lines.append(tr("OBD port (bus 1): {}{}").format(
+      tr("on") if st.get("obd_on") else tr("off"), tr(" (requested)") if st.get("obd_wanted") and not st.get("obd_on") else ""))
     lines.append(tr("0x165/0x16A from car, last 1 s: {}   before: {}   after quieting: {}").format(
       st.get("car_frames_1s"), st.get("car_frames_before"),
       "--" if st.get("car_frames_check") is None else st.get("car_frames_check")))

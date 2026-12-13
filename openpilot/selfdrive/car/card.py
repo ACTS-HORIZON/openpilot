@@ -190,6 +190,8 @@ class Car:
     self.park_probe_cmd: tuple[str, str | None] | None = None
     self.park_probe_status_last_put = 0.
     self.params.remove("HyundaiParkProbeStatus")
+    self.params.remove("HyundaiParkProbeObd")
+    self.park_probe_obd_put: bool | None = None
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
@@ -353,6 +355,16 @@ class Car:
         if probe_cmd:
           self.params.remove("HyundaiParkProbeCmd")
           self.park_probe_cmd = (probe_cmd.strip().lower(), self.params.get("HyundaiParkProbeDiag"))
+
+        # bus 1 on the OBD port for the parking unit's diagnostics: we ask, pandad switches and confirms
+        want_obd = self.park_probe.want_obd
+        if want_obd != self.park_probe_obd_put:
+          self.params.put_bool("HyundaiParkProbeObd", want_obd)
+          self.park_probe_obd_put = want_obd
+        obd_on = self.params.get_bool("HyundaiParkProbeObdOn")
+        if obd_on != self.park_probe.obd_on:
+          self.park_probe.obd_on = obd_on
+          self.park_probe.changed = True
 
         now = time.monotonic()
         running = self.park_probe.phase in ("diag", "check", "sending", "winding_down")

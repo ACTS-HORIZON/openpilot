@@ -82,6 +82,8 @@ public:
   void set_can_fd_auto(uint16_t bus, bool enabled);
   void set_data_speed_kbps(uint16_t bus, uint16_t speed);
   void set_canfd_non_iso(uint16_t bus, bool non_iso);
+  // horizonpilot TEST: panda bus 1 to the OBD port (true) or the harness (false). Works in any safety mode.
+  void set_obd_can(bool obd);
   void can_send(const capnp::List<cereal::CanData>::Reader &can_data_list);
   bool can_receive(std::vector<can_frame>& out_vec);
   void can_reset_communications();

@@ -248,7 +248,9 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"HyundaiPrecondFrameFormat", {CLEAR_ON_MANAGER_START, JSON}},  // horizonpilot: 0xC7 frame formats seen by pandad
     {"HyundaiParkProbeCmd", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, STRING}},  // horizonpilot TEST: "check" / "start" / "stop"
     {"HyundaiParkProbeStatus", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, JSON}},  // horizonpilot TEST: written by card
-    {"HyundaiParkProbeDiag", {PERSISTENT, STRING}},  // horizonpilot TEST: parking ECU diag address, "7B1" or "1:7B1" (bus:addr)
+    {"HyundaiParkProbeDiag", {PERSISTENT, STRING}},  // horizonpilot TEST: parking ECU diag address, "7B1", or forced path "obd:7B1" / "0:7B1" / "1:7B1"
+    {"HyundaiParkProbeObd", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, BOOL}},  // horizonpilot TEST: card asks pandad for bus 1 on the OBD port
+    {"HyundaiParkProbeObdOn", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, BOOL}},  // horizonpilot TEST: pandad says bus 1 is on the OBD port
     {"SubaruStopAndGo", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"SubaruStopAndGoManualParkingBrake", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TeslaCoopSteering", {PERSISTENT | BACKUP, BOOL, "0"}},

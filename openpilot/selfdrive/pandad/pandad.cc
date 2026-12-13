@@ -415,6 +415,33 @@ void process_precond_test(Panda *panda, bool engaged) {
   }
 }
 
+// horizonpilot TEST: GV60 parking-assist probe. The parking unit's diagnostics (0x7B1 -> 0x7B9) answer only through
+// the OBD port, so card sets HyundaiParkProbeObd while the probe talks to it there. Bus 1 then goes to the OBD port
+// (panda control 0xdb, the car safety mode stays as it is) and HyundaiParkProbeObdOn says so. Only while onroad and
+// not engaged; on the GV60 (LFA steering) nothing openpilot reads or sends is on harness bus 1. The request is sent
+// again every second while wanted, since setting a safety mode puts the panda back to normal.
+void process_park_probe_obd(Panda *panda, bool engaged, bool is_onroad) {
+  static Params params;
+  static bool obd_on = false;
+  static int resend = 0;
+
+  const bool want = is_onroad && !engaged && params.getBool("HyundaiParkProbeObd");
+  if (want && (!obd_on || ++resend >= 10)) {
+    panda->set_obd_can(true);
+    resend = 0;
+    if (!obd_on) {
+      obd_on = true;
+      params.putBool("HyundaiParkProbeObdOn", true);
+      LOGW("park probe: panda bus 1 now on the OBD port");
+    }
+  } else if (!want && obd_on) {
+    panda->set_obd_can(false);
+    obd_on = false;
+    params.putBool("HyundaiParkProbeObdOn", false);
+    LOGW("park probe: panda bus 1 back on the harness");
+  }
+}
+
 void pandad_run(Panda *panda) {
   const bool no_fan_control = getenv("NO_FAN_CONTROL") != nullptr;
   const bool spoofing_started = getenv("STARTED") != nullptr;
@@ -452,6 +479,7 @@ void pandad_run(Panda *panda) {
       always_offroad = panda_safety.getOffroadMode();
       process_panda_state(panda, &pm, engaged, engaged_mads, is_onroad, spoofing_started, always_offroad);
       panda_safety.configureSafetyMode(is_onroad);
+      process_park_probe_obd(panda, engaged || engaged_mads, is_onroad);
     }
 
     // Send out peripheralState at 2Hz

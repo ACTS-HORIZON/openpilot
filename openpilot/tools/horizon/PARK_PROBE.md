@@ -8,14 +8,19 @@ up to 117 Nm. The 0xCB lane-keeping angle command was tried first (routes 000002
 The parking ECU sends 0x165 / 0x16A itself at 50 Hz on E-CAN (bus 0), the same bus the comma sends on. It has to
 go quiet first, or the EPS sees two senders. Same trick as upstream opendbc's CANFD_ENABLE_BLINKERS:
 UDS `10 03` (extended session), `28 83 01` (stop sending and receiving, no reply), then `3E 80` (tester present)
-every second to keep it quiet. The GV60 parking ECU never answered the boot firmware query, so the address is a
-setting and both buses are tried (1 first, then 0).
+every second to keep it quiet. The GV60 parking ECU (0x7B1 -> 0x7B9) answers diagnostics only through the OBD port:
+in route 0000021f's boot query it answered tester present and `22 F100` (with "not supported", so no firmware entry)
+only while panda bus 1 was switched to the OBD port. So the probe first has pandad switch bus 1 to the OBD port
+(param `HyundaiParkProbeObd`, pandad confirms in `HyundaiParkProbeObdOn`, panda control 0xdb, the safety mode stays),
+keeps it there for tester present during the whole test, and switches back 0.5 s after waking the unit. Bus 0 is
+tried next if the OBD port gets no answer. On the GV60 (LFA steering) openpilot reads and sends nothing on harness
+bus 1, so nothing else notices. pandad only switches while onroad and not engaged.
 
 - Panda (opendbc branch `claude/project-thread-310mym`, flag PARK_PROBE = 64, set on the GV60):
   - everything only at a standstill
   - 0x165 steering request (b11 state 4 or 5) only with driver torque within 150 and |angle| <= 15 deg
   - 0x16A b16 (gear request bits 0-3, turn signal request bits 5-7) must be 0, always
-  - UDS only `10 03`, `10 01`, `28 83 01`, `3E 80`, only to 0x780-0x7BF, bus 0 or 1
+  - UDS only `10 03`, `10 01`, `28 83 01`, `3E 80`, only to 0x780-0x7BF, bus 0 or 1 (bus 1 = the OBD port while switched)
 - card (`sunnypilot/selfdrive/car/hyundai_park_probe.py`), command param `HyundaiParkProbeCmd`:
   - `check`: quiet the parking ECU, count 0x165 / 0x16A from the car for 1 s, wake it (`10 01`). No steering frames.
   - `start`: the same, then if the car went quiet, 18 s of frames at 50 Hz copied from route 238:
@@ -25,7 +30,8 @@ setting and both buses are tried (1 first, then 0).
     driver torque over 120, EPS state 7 (left parking mode) or the parking ECU sending again.
 - Settings > Vehicle: "Parking Steering Probe (parked test)", buttons Quiet Check Only / Full Test / Stop, live status.
 
-Diag address setting (`HyundaiParkProbeDiag`, default `7B1`): `7B1` tries bus 1 then 0, `0:7B1` forces bus 0.
+Diag address setting (`HyundaiParkProbeDiag`, default `7B1`): `7B1` tries the OBD port then bus 0. Force one path
+with `obd:7B1`, `0:7B1` or `1:7B1` (harness bus 1, which never answered).
 Must be 0x780-0x7BF (panda limit). Set over SSH:
 `echo -n "7B1" > /data/params/d/HyundaiParkProbeDiag`
 
@@ -35,7 +41,9 @@ Must be 0x780-0x7BF (panda limit). Set over SSH:
 2. Car on (READY), in P, foot on the brake, wait for onroad. Wheel near center, hands off.
 3. Settings > Vehicle, scroll to the probe row. Tap **Quiet Check Only** first.
    - "Checked" and "after quieting: 0" means the parking unit went quiet. Go to step 4.
-   - "did not answer" means the address is wrong: set it from the scan and try again.
+   - "OBD port (bus 1): on" should show while it runs. "pandad never put bus 1 on the OBD port" means the device
+     isn't running this branch's pandad yet (reboot after the update).
+   - "did not answer" means the unit didn't reply on the OBD port or bus 0: send me the route.
    - "still sent N frames" means it answered but kept talking: stop here and send me the route.
 4. Tap **Full Test**. Watch the wheel for ~20 s. It should turn about 5 deg left, back, 5 deg right, back.
 5. Note the time. SSH status: `cat /data/params/d/HyundaiParkProbeStatus`.
