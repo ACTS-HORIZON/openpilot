@@ -254,6 +254,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"HyundaiParkProbeElmOn", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, BOOL}},  // horizonpilot TEST: pandad says the ELM327 / OBD mode is on
     {"HyundaiParkStartupStatus", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, JSON}},  // horizonpilot TEST: startup-style check results, written by card
     {"HyundaiParkIgnArm", {PERSISTENT, INT}},  // horizonpilot TEST: unix time; card disables the parking unit once on the next start
+    {"HyundaiParkHuntStatus", {PERSISTENT, JSON}},  // horizonpilot TEST: Condition Hunt results (parking unit), kept for a screenshot
     {"HyundaiParkIgnStatus", {PERSISTENT, JSON}},  // horizonpilot TEST: result of that startup disable, kept until the next run
     {"HyundaiParkProbeObdOn", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, BOOL}},  // horizonpilot TEST: pandad says bus 1 is on the OBD port
     {"SubaruStopAndGo", {PERSISTENT | BACKUP, BOOL, "0"}},

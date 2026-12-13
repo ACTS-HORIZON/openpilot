@@ -79,10 +79,43 @@ class HyundaiSettings(BrandSettings):
       right_callback=self._ign_disarm,
     )
 
-    self.items = [self.longitudinal_tuning_item, self.ign_status_item, self.ign_buttons,
+    # horizonpilot TEST: Condition Hunt on the parking unit (sessions, IDs, every 28 form, gateway check). Writes HyundaiParkHuntStatus
+    self.hunt_status: dict | None = None
+    self.hunt_status_item = ListItemSP(title=lambda: tr("Condition Hunt (parking unit)"), description=self._hunt_description)
+    self.hunt_status_item.set_right_value(self._hunt_right_value)
+    self.hunt_button = simple_button_item_sp(lambda: tr("Hunt"), callback=lambda: self._probe_command("hunt"), button_width=500)
+
+    self.items = [self.longitudinal_tuning_item, self.hunt_status_item, self.hunt_button, self.ign_status_item, self.ign_buttons,
                   self.probe_status_item, self.probe_buttons, self.probe_stop,
                   self.startup_status_item, self.startup_button,
                   self.precond_status_item, self.precond_buttons, self.precond_classic_item]
+
+  def _hunt_right_value(self) -> str:
+    st = self.hunt_status
+    if st is None:
+      return ""
+    return {"running": tr("Running"), "done": tr("Done"), "aborted": tr("Stopped"), "refused": tr("Not started")}.get(st.get("phase"), "")
+
+  def _hunt_description(self) -> str:
+    lines = [tr("Car in P, parked. No steering frames. Looks for the condition behind the parking unit's F3: talks to it " +
+                "straight on bus 0 and bus 2 (around the gateway), reads its part numbers, versions and stored faults, " +
+                "tries every form of 28 in the extended session, and sweeps the factory sessions (10 04, 10 40-7E, never " +
+                "10 02), trying 28 in each one that exists, pings 0x730 (read only), then checks whether the gateway passes 28 " +
+                "at all with a harmless 28 00 01 to the front radar. Ends with 10 01 to everything it touched. About 30 s; " +
+                "an openpilot alert may show while it runs. Run Hunt once as is, then hold the parking sensor button " +
+                "until Parking Collision-avoidance Assist turns off and run it again. " +
+                "Screenshot when it says Done (scroll for the full list).")]
+    st = self.hunt_status
+    if st is None:
+      return "\n".join(lines)
+    if st.get("reason"):
+      lines.append(tr("Reason: {}").format(st.get("reason")))
+    if st.get("verdict"):
+      lines.append(tr("VERDICT: {}").format(st.get("verdict")))
+    lines.append(tr("Mode: {}   time {} s   startup mode {}").format(st.get("mode"), st.get("t"),
+                                                                        tr("on") if st.get("elm_on") else tr("off")))
+    lines += st.get("lines") or []
+    return "\n".join(lines)
 
   def _ign_arm(self):
     ui_state.params.put("HyundaiParkIgnArm", int(wall_time()))
@@ -293,9 +326,14 @@ class HyundaiSettings(BrandSettings):
       self.probe_diag = ui_state.params.get("HyundaiParkProbeDiag") or ""
       self.ign_arm = ui_state.params.get("HyundaiParkIgnArm")
       self.ign_status = ui_state.params.get("HyundaiParkIgnStatus")
+      self.hunt_status = ui_state.params.get("HyundaiParkHuntStatus")
       self.precond_frame_format = ui_state.params.get("HyundaiPrecondFrameFormat")
       self.precond_classic_item.action_item.set_state(ui_state.params.get_bool("HyundaiPrecondClassicCan"))
 
+    self.hunt_status_item.set_visible(self.precond_available)
+    self.hunt_status_item.show_description(True)
+    self.hunt_button.set_visible(self.precond_available)
+    self.hunt_button.action_item.set_enabled(self.probe_status is not None)
     self.ign_status_item.set_visible(self.precond_available)
     self.ign_status_item.show_description(True)
     self.ign_buttons.set_visible(self.precond_available)

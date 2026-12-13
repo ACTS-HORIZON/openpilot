@@ -27,6 +27,7 @@ from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfac
 from openpilot.sunnypilot.selfdrive.car.hyundai_precond import PrecondRequester
 from openpilot.sunnypilot.selfdrive.car.hyundai_park_probe import ParkProbe
 from openpilot.sunnypilot.selfdrive.car.hyundai_park_startup_check import RUNNING as STARTUP_RUNNING, StartupCheck
+from openpilot.sunnypilot.selfdrive.car.hyundai_park_condition_hunt import ConditionHunt
 from openpilot.sunnypilot.selfdrive.car.hyundai_park_ign_disable import IgnDisable, arm_is_fresh, set_mux_with_timeout
 
 REPLAY = "REPLAY" in os.environ
@@ -52,6 +53,14 @@ def obd_callback(params: Params) -> ObdCallback:
       params.get_bool("ObdMultiplexingChanged", block=True)
       cloudlog.warning("OBD multiplexing set successfully")
   return set_obd_multiplexing
+
+
+def hunt_can_recv():
+  """horizonpilot TEST: the Condition Hunt thread's own CAN reader (card's socket stays card's)."""
+  sock = messaging.sub_sock('can', timeout=20)
+  def recv():
+    return [[(m.address, m.dat, m.src) for m in can.can] for can in messaging.drain_sock(sock, wait_for_one=True)]
+  return recv
 
 
 def can_comm_callbacks(logcan: messaging.SubSocket, sendcan: messaging.PubSocket) -> tuple[CanRecvCallable, CanSendCallable]:
@@ -206,6 +215,9 @@ class Car:
     self.params.remove("HyundaiParkStartupStatus")
     self.params.remove("HyundaiParkProbeElm")
     self.startup_elm_put: bool | None = None
+    # horizonpilot TEST: Condition Hunt (session sweep / DIDs / 28 forms on the parking unit), own thread
+    self.hunt = ConditionHunt(self.park_probe.available, self.park_probe.bus)
+    self.hunt_status_last_put = 0.
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
@@ -227,6 +239,7 @@ class Car:
     CS_SP = convert_to_capnp(CS_SP)
     self.park_probe.update_state(CS)
     self.startup_check.update_state(CS)
+    self.hunt.update_state(CS)
 
     # Update radar tracks from CAN
     RD: structs.RadarDataT | None = self.RI.update(can_list)
@@ -325,18 +338,23 @@ class Car:
       if park_probe_cmd is not None:
         probe_running = self.park_probe.phase in ("diag", "check", "sending", "winding_down", "holding")
         startup_running = self.startup_check.phase in STARTUP_RUNNING
+        hunt_running = self.hunt.phase == "running"
         if park_probe_cmd[0] == "stop":
           self.startup_check.command("stop", now_nanos)
+          self.hunt.command("stop", hunt_can_recv)
           accepted = self.park_probe.command("stop", now_nanos, park_probe_cmd[1])
+        elif park_probe_cmd[0] == "hunt":
+          accepted = not probe_running and not startup_running and self.hunt.command(park_probe_cmd[0], hunt_can_recv)
+          self.hunt.changed = True
         elif park_probe_cmd[0] == "startup":
-          accepted = not probe_running and self.startup_check.command("startup", now_nanos)
+          accepted = not probe_running and not hunt_running and self.startup_check.command("startup", now_nanos)
           self.startup_check.changed = True
         else:
-          accepted = not startup_running and self.park_probe.command(park_probe_cmd[0], now_nanos, park_probe_cmd[1])
+          accepted = not startup_running and not hunt_running and self.park_probe.command(park_probe_cmd[0], now_nanos, park_probe_cmd[1])
         cloudlog.event("park probe command", cmd=park_probe_cmd[0], diag=park_probe_cmd[1], accepted=accepted,
                        available=self.park_probe.available, status=self.park_probe.status())
         self.park_probe.changed = True
-      can_sends = can_sends + self.park_probe.update(now_nanos) + self.startup_check.update(now_nanos)
+      can_sends = can_sends + self.park_probe.update(now_nanos) + self.startup_check.update(now_nanos) + self.hunt.pop_sends()
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
@@ -418,7 +436,7 @@ class Car:
           self.park_probe.changed = True
 
         # startup-style check: card asks for the ELM327 / OBD mode, pandad switches and confirms
-        want_elm = self.startup_check.want_elm
+        want_elm = self.startup_check.want_elm or self.hunt.want_elm
         if want_elm != self.startup_elm_put:
           self.params.put_bool("HyundaiParkProbeElm", want_elm)
           self.startup_elm_put = want_elm
@@ -426,6 +444,7 @@ class Car:
         if elm_on != self.startup_check.elm_on:
           self.startup_check.elm_on = elm_on
           self.startup_check.changed = True
+        self.hunt.elm_on = elm_on
 
         now = time.monotonic()
         startup_running = self.startup_check.phase in STARTUP_RUNNING
@@ -437,6 +456,14 @@ class Car:
           if startup_running or changed:
             cloudlog.event("park startup check status", **st)
           self.startup_status_last_put = now
+
+        hunt_running = self.hunt.phase == "running"
+        if self.hunt.changed or (hunt_running and now - self.hunt_status_last_put > 0.5):
+          st = self.hunt.status()
+          self.params.put("HyundaiParkHuntStatus", st)
+          if not hunt_running and st["phase"] in ("done", "aborted"):
+            cloudlog.event("park condition hunt", **st)
+          self.hunt_status_last_put = now
 
         running = self.park_probe.phase in ("diag", "check", "sending", "winding_down", "holding")
         if self.park_probe.changed or (running and now - self.park_probe_status_last_put > 0.25) or \
