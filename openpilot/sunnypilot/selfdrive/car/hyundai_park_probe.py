@@ -42,6 +42,13 @@ The parking ECU comes back by itself a few seconds after tester present stops, a
          repeated counters keeps ours and drops the car's next one, and our frames never start at the same moment as
          the car's (two senders colliding on one ID is what took a bus down on an Ioniq 5 PE). Stops on bus-0
          transmit errors too.
+         Result Dec 13 (route not yet uploaded): REACHED, b5 0x43 -> 0x44 one frame after our first state-4 frame.
+
+  angle: Angle Test (Dec 13). Same as reach (no UDS, parking unit keeps sending, counter lead), but goes through:
+         ready 1 s, handshake, active at the start angle 1.44 s, then +5 deg over 1 s, hold 1 s, back, -5 deg, hold,
+         back, then ready / idle. It needs the EPS to reach 5 (active) within 0.5 s of the handshake and stay at 5:
+         any drop, 7, the wheel more than 8 deg from where it started, hands, leaving P or bus errors stop it. Answers
+         whether the EPS holds active mode and follows our angle while the real unit's frames are still on the bus.
 """
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanData
@@ -99,6 +106,25 @@ REACH_SCHEDULE = [
 ]
 REACH_END_S = REACH_SCHEDULE[-1][1]
 
+# Angle test (unit left running): (t_start, t_end, step, spas1 state, angle offset from, to)
+ANGLE_SCHEDULE = [
+  (0.0, 1.0, "ready", 3, 0., 0.),
+  (1.0, 1.06, "handshake", 4, 0., 0.),
+  (1.06, 2.5, "active hold", 5, 0., 0.),
+  (2.5, 3.5, "active +5", 5, 0., STEP_DEG),
+  (3.5, 4.5, "active hold +5", 5, STEP_DEG, STEP_DEG),
+  (4.5, 5.5, "active back", 5, STEP_DEG, 0.),
+  (5.5, 6.5, "active -5", 5, 0., -STEP_DEG),
+  (6.5, 7.5, "active hold -5", 5, -STEP_DEG, -STEP_DEG),
+  (7.5, 8.5, "active back", 5, -STEP_DEG, 0.),
+  (8.5, 9.0, "active hold", 5, 0., 0.),
+  (9.0, 9.5, "ready", 3, 0., 0.),
+  (9.5, 9.7, "idle", 3, 0., 0.),
+]
+ANGLE_END_S = ANGLE_SCHEDULE[-1][1]
+ANGLE_ACTIVE_WAIT_S = 0.5   # EPS must show 5 this soon after our first state-4 frame
+ANGLE_MAX_MOVE = 8.0        # wheel this far from the start angle -> stop (we ask for 5 at most)
+
 # Frame bodies copied from route 00000238--b9a422cad3 (bytes 0-1 checksum, byte 2 counter are filled in).
 # SPAS1: b3 0x48 idle / 0x4B parking system on, b11 bits 2-4 state, b12-13 angle (0.1 deg, signed, + = left), b14 0x02
 # SPAS2: b15 low nibble mirrors the state, b16 gear (bits 0-3) / turn signal (bits 5-7) request: always 0 here
@@ -134,6 +160,14 @@ SCHEDULE_END_S = SCHEDULE[-1][1]
 def schedule_at(t: float) -> tuple[str, int, float]:
   """(step, spas1 state, angle offset) at t seconds into sending."""
   for t0, t1, step, state, o0, o1 in SCHEDULE:
+    if t0 <= t < t1:
+      return step, state, o0 + (o1 - o0) * (t - t0) / (t1 - t0)
+  return "end", 3, 0.
+
+
+def angle_at(t: float) -> tuple[str, int, float]:
+  """(step, spas1 state, angle offset) at t seconds into the angle test."""
+  for t0, t1, step, state, o0, o1 in ANGLE_SCHEDULE:
     if t0 <= t < t1:
       return step, state, o0 + (o1 - o0) * (t - t0) / (t1 - t0)
   return "end", 3, 0.
@@ -244,6 +278,8 @@ class ParkProbe:
     self.real_165: tuple[int, int] | None = None   # car 0x165 (b3, b11)
     self.real_165_changes: list[str] = []
     self.reach_sent = {"lead": 0, "own": 0}
+    self.angle_max = 0.   # angle test: furthest left / right of the start angle while we asked for 4 / 5
+    self.angle_min = 0.
     self.bus0_tec = 0
     self.bus0_tec_max = 0
     self.bus0_busoff: int | None = None
@@ -276,7 +312,7 @@ class ParkProbe:
             if addr == SPAS1_ADDR and len(dat) > 11:
               key = (dat[3], dat[11])
               if key != self.real_165:
-                if self.real_165 is not None and self.mode == "reach" and self.phase in ("check", "sending", "winding_down") \
+                if self.real_165 is not None and self.mode in ("reach", "angle") and self.phase in ("check", "sending", "winding_down") \
                    and len(self.real_165_changes) < 8:
                   self.real_165_changes.append(f"b3 {self.real_165[0]:#04x}->{key[0]:#04x} b11 {self.real_165[1]:#04x}->{key[1]:#04x}" +
                                                f" @ {self._t_send():.2f}s")
@@ -315,7 +351,7 @@ class ParkProbe:
     """Bus 0 health from pandaStates (card), for the reach test's error stop."""
     self.bus0_tec = tec
     self.bus0_busoff = bus_off_cnt
-    if self.phase in ("check", "sending", "winding_down") and self.mode == "reach":
+    if self.phase in ("check", "sending", "winding_down") and self.mode in ("reach", "angle"):
       self.bus0_tec_max = max(self.bus0_tec_max, tec)
 
   def update_state(self, CS) -> None:
@@ -342,10 +378,10 @@ class ParkProbe:
       if self.phase in ("diag", "check", "sending", "holding"):
         self._abort("stopped by you", now_nanos)
       return True
-    if cmd not in ("check", "start", "reach") or self.phase in ("diag", "check", "sending", "winding_down"):
+    if cmd not in ("check", "start", "reach", "angle") or self.phase in ("diag", "check", "sending", "winding_down"):
       return False
-    if cmd == "reach":
-      return self._start_reach(now_nanos)
+    if cmd in ("reach", "angle"):
+      return self._start_reach(now_nanos, cmd)
     from_hold = self.phase == "holding"
 
     blockers = self._blockers()
@@ -393,9 +429,10 @@ class ParkProbe:
     self._set_phase("diag", now_nanos)
     return True
 
-  def _start_reach(self, now_nanos: int) -> bool:
+  def _start_reach(self, now_nanos: int, mode: str = "reach") -> bool:
+    name = "Reach Test" if mode == "reach" else "Angle Test"
     if self.phase == "holding":
-      self.reason = "Reach Test not started: the parking unit is held quiet, press Stop first (still holding)"
+      self.reason = f"{name} not started: the parking unit is held quiet, press Stop first (still holding)"
       self.changed = True
       return False
     blockers = self._blockers()
@@ -406,11 +443,12 @@ class ParkProbe:
     if self.mdps_raw is None:
       blockers.append("no 0x0EA from the EPS yet")
     if blockers:
-      self.phase, self.mode, self.reason = "refused", "reach", ", ".join(blockers)
+      self.phase, self.mode, self.reason = "refused", mode, ", ".join(blockers)
       self.changed = True
       return False
-    self.mode, self.reason, self.reach_verdict = "reach", "", ""
-    self.from_hold, self.silenced, self.diag_log, self.replies = False, False, ["reach test: no UDS, parking unit keeps sending"], []
+    self.mode, self.reason, self.reach_verdict = mode, "", ""
+    self.from_hold, self.silenced, self.diag_log, self.replies = False, False, [f"{name}: no UDS, parking unit keeps sending"], []
+    self.angle_max, self.angle_min = 0., 0.
     self.car_frames_check, self.car_frames_before = None, sum(self._car_1s)
     self.tx_echoed = {SPAS1_ADDR: 0, SPAS2_ADDR: 0, "uds": 0}
     self.mdps_changes, self.mdps_max, self.handshake_ns, self.t5 = [], 0, 0, None
@@ -606,7 +644,7 @@ class ParkProbe:
 
   def _update_check(self, now_nanos: int) -> list[CanData]:
     t = (now_nanos - self.phase_start_ns) / 1e9
-    if self.mode == "reach":
+    if self.mode in ("reach", "angle"):
       if self.mdps_raw != self.reach_b5:
         self.end_phase = "aborted"
         self.reason = f"EPS parking mode moved by itself during the baseline ({self.reach_b5:#04x} -> {self.mdps_raw:#04x}), nothing sent"
@@ -651,6 +689,8 @@ class ParkProbe:
     t = (now_nanos - self.send_start_ns) / 1e9
     if self.mode == "reach":
       return self._update_reach(now_nanos, t)
+    if self.mode == "angle":
+      return self._update_angle(now_nanos, t)
     if self.car_frames >= CAR_FRAMES_ABORT:
       self._abort(f"parking unit started sending again ({self.car_frames} frames)", now_nanos)
       return self._update_wind_down(now_nanos)
@@ -714,6 +754,62 @@ class ParkProbe:
     self.last = {"t": round(t, 2), "step": step, "state": state, "req": round(angle, 1)}
     return self._spas(step, state, angle, lead=True)
 
+  def _angle_stop(self, verdict: str, now_nanos: int) -> list[CanData]:
+    self.reach_verdict = verdict
+    self._abort(verdict.split(":", maxsplit=1)[0].lower(), now_nanos)
+    return self._update_wind_down(now_nanos)
+
+  def _update_angle(self, now_nanos: int, t: float) -> list[CanData]:
+    problem = self._reach_problem()
+    if problem and problem != "eps":
+      self._abort(problem, now_nanos)
+      return self._update_wind_down(now_nanos)
+    st, raw = self.mdps_state, "--" if self.mdps_raw is None else f"{self.mdps_raw:#04x}"
+    step = self.last.get("step", "?")
+    if self.handshake_ns:
+      ths = (now_nanos - self.handshake_ns) / 1e9
+      if st == 7:
+        return self._angle_stop(f"EPS ABORTED: parking mode went to {raw} (7 = aborted) at {t:.2f} s ({step}).", now_nanos)
+      if self.t5 is not None and st != 5 and angle_at(t)[1] == 5:
+        return self._angle_stop(f"DROPPED: EPS went active (5) {self.t5:.2f} s after our handshake, then to {raw} at {t:.2f} s " +
+                                f"({step}). Wheel moved +{self.angle_max:.1f} / {self.angle_min:.1f} deg before that. The real " +
+                                "unit's frames probably pulled it out.", now_nanos)
+      if self.t5 is None and ths > ANGLE_ACTIVE_WAIT_S:
+        return self._angle_stop(f"NOT ACTIVE: EPS parking mode is {raw}, never reached 5 within {ANGLE_ACTIVE_WAIT_S} s of the " +
+                                "handshake (it showed 4 in the Reach Test).", now_nanos)
+    if abs(self.cs_angle - self.a0) > ANGLE_MAX_MOVE:
+      return self._angle_stop(f"STOPPED: wheel at {self.cs_angle:.1f} deg, more than {ANGLE_MAX_MOVE:.0f} deg from the start " +
+                              f"({self.a0:.1f}), at {t:.2f} s ({step}).", now_nanos)
+    if t >= ANGLE_END_S:
+      self.end_phase = "done"
+      self._set_phase("done", now_nanos)
+      self._angle_finish()
+      return []
+    step, state, offset = angle_at(t)
+    if state == 4 and not self.handshake_ns:
+      self.handshake_ns = now_nanos
+    if state >= 4:
+      move = self.cs_angle - self.a0
+      self.max_angle_move = max(self.max_angle_move, abs(move))
+      self.angle_max, self.angle_min = max(self.angle_max, move), min(self.angle_min, move)
+    angle = max(-14.5, min(14.5, self.a0 + offset)) if state >= 4 else 0.
+    if step != self.last.get("step"):
+      self.changed = True
+    self.last = {"t": round(t, 2), "step": step, "state": state, "req": round(angle, 1)}
+    return self._spas(step, state, angle, lead=True)
+
+  def _angle_finish(self) -> None:
+    if self.reach_verdict:
+      return
+    got = f"+{self.angle_max:.1f} / {self.angle_min:.1f} deg from the start (asked +5 / -5)"
+    t5 = f"active {self.t5:.2f} s after the handshake and stayed there" if self.t5 is not None else "active"
+    if self.angle_max >= 4.0 and self.angle_min <= -4.0:
+      self.reach_verdict = f"STEERED: EPS went {t5}, and the wheel followed our angle: {got}. No hardware needed so far."
+    elif self.max_angle_move >= 1.0:
+      self.reach_verdict = f"PARTLY: EPS went {t5}, but the wheel only moved {got}."
+    else:
+      self.reach_verdict = f"HELD, NO MOVE: EPS went {t5}, but the wheel didn't follow: {got}."
+
   def _reach_finish(self) -> None:
     if self.reach_verdict:
       return
@@ -729,10 +825,12 @@ class ParkProbe:
       self._set_phase(self.end_phase, now_nanos)
       if self.mode == "reach" and self.end_phase == "done":
         self._reach_finish()
+      if self.mode == "angle" and self.end_phase == "done":
+        self._angle_finish()
       return []
     step = "ready" if t < WIND_DOWN_READY_S else "idle"
     self.last = {**self.last, "step": f"wind down: {step}", "state": 3, "req": 0.}
-    if self.mode == "reach":
+    if self.mode in ("reach", "angle"):
       return self._spas(step, 3, 0., lead=True)
     if (self.frame - self.send_frame0) % 2:
       return []
@@ -819,4 +917,6 @@ class ParkProbe:
       "car_165_changes": self.real_165_changes,
       "bus0_tec": self.bus0_tec,
       "bus0_tec_max": self.bus0_tec_max,
+      "angle_max": round(self.angle_max, 1),
+      "angle_min": round(self.angle_min, 1),
     }
