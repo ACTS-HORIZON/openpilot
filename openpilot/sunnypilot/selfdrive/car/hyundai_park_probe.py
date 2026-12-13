@@ -180,6 +180,11 @@ class ParkProbe:
     self.car_frames_before = 0  # last second before silencing, for comparison
     self._car_1s: list[int] = []
     self._car_window = 0
+    self._bus1_1s: list[int] = []   # non-diag frames on panda bus 1: ~480/s from the harness, ~0 once on the OBD port
+    self._bus1_window = 0
+    self.bus1_since_ready = 0       # bus 1 car frames since the OBD port was confirmed and settled
+    self.obd_ready_ns = 0
+    self.replies: list[str] = []    # every frame from the unit's reply address, raw
 
     self.send_start_ns = 0
     self.send_frame0 = 0
@@ -228,7 +233,12 @@ class ParkProbe:
                 self.t5 = round((self.now_ns - self.handshake_ns) / 1e9, 2)
             self.mdps_state = st
             self.changed = True
-        elif addr == reply_addr and src in (0, 1) and len(dat) >= 4:
+        elif src == 1 and not 0x700 <= addr < 0x800:
+          self._bus1_window += 1
+          self.bus1_since_ready += 1
+        if addr == reply_addr and src in (0, 1) and len(self.replies) < 6:
+          self.replies.append(f"bus {src}: {bytes(dat).hex()}")
+        if addr == reply_addr and src in (0, 1) and len(dat) >= 4:
           if self.phase == "diag" and self.bus_idx < len(self.diag_paths) and src == self.diag_paths[self.bus_idx][0]:
             if dat[1] == 0x50 and dat[2] == 0x03:
               self.reply = "ok"
@@ -279,7 +289,8 @@ class ParkProbe:
     self.diag_paths = [forced_path] if forced_path is not None else list(DIAG_PATHS)
     self.mode, self.reason = cmd, ""
     self.diag_bus, self.diag_obd, self.diag_log, self.silenced = None, False, [], False
-    self.obd_since_ns, self.obd_confirmed_ns, self.obd_release_ns = 0, 0, 0
+    self.replies = []
+    self.obd_since_ns, self.obd_confirmed_ns, self.obd_release_ns, self.obd_ready_ns = 0, 0, 0, 0
     self.car_frames_check, self.car_frames_before = None, sum(self._car_1s)
     self.tx_echoed = {SPAS1_ADDR: 0, SPAS2_ADDR: 0, "uds": 0}
     self.mdps_changes, self.mdps_max, self.handshake_ns, self.t5 = [], 0, 0, None
@@ -320,6 +331,8 @@ class ParkProbe:
     if self.frame % 10 == 0:
       self._car_1s = (self._car_1s + [self._car_window])[-10:]
       self._car_window = 0
+      self._bus1_1s = (self._bus1_1s + [self._bus1_window])[-10:]
+      self._bus1_window = 0
     if not self.counting:
       self.car_frames = 0
 
@@ -361,7 +374,7 @@ class ParkProbe:
     """Move to the next diag path. False when there is none left (the probe has ended)."""
     self.bus_idx += 1
     self.tries, self.reply = 0, None
-    self.obd_since_ns, self.obd_confirmed_ns = 0, 0
+    self.obd_since_ns, self.obd_confirmed_ns, self.obd_ready_ns = 0, 0, 0
     if self.bus_idx < len(self.diag_paths) and not self.diag_paths[self.bus_idx][1]:
       self.want_obd = False
     if self.bus_idx >= len(self.diag_paths):
@@ -387,7 +400,11 @@ class ParkProbe:
     if not self.obd_confirmed_ns:
       self.obd_confirmed_ns = now_nanos
       self.diag_log.append(f"bus 1 on the OBD port after {(now_nanos - self.obd_since_ns) / 1e9:.1f}s")
-    return True if now_nanos - self.obd_confirmed_ns >= OBD_SETTLE_S * 1e9 else None
+    if now_nanos - self.obd_confirmed_ns < OBD_SETTLE_S * 1e9:
+      return None
+    if not self.obd_ready_ns:
+      self.obd_ready_ns, self.bus1_since_ready = now_nanos, 0
+    return True
 
   def _update_diag(self, now_nanos: int) -> list[CanData]:
     bus, obd = self.diag_paths[self.bus_idx]
@@ -420,7 +437,11 @@ class ParkProbe:
       return []
     if refused or self.tries >= DIAG_TRIES_PER_BUS:
       if not refused:
-        self.diag_log.append(f"{self.diag_addr:#x} on {path_name((bus, obd))}: no answer")
+        extra = ""
+        if obd:
+          span = (now_nanos - self.obd_ready_ns) / 1e9
+          extra = f" (bus 1 car frames in {span:.1f}s on the OBD port: {self.bus1_since_ready}; 0 = switched, hundreds = still on the harness)"
+        self.diag_log.append(f"{self.diag_addr:#x} on {path_name((bus, obd))}: no answer{extra}")
       if not self._next_path(now_nanos):
         return []
       return self._update_diag(now_nanos)
@@ -533,6 +554,8 @@ class ParkProbe:
       "obd_wanted": self.want_obd,
       "obd_on": self.obd_on,
       "diag_log": self.diag_log[-5:],
+      "replies": self.replies,
+      "bus1_frames_1s": sum(self._bus1_1s),
       "silenced": self.silenced,
       "car_frames_1s": sum(self._car_1s),
       "car_frames_before": self.car_frames_before,

@@ -62,3 +62,13 @@ Everything comes back a few seconds after the test ends, and always after a car 
 
 ## Revert
 Settings > Software: target branch back to `claude/confident-einstein-en596q`, reboot.
+
+## If Quiet Check says "did not answer" on the OBD port
+The screen now shows "Bus 1 car frames" and the raw replies from 0x7B9. In the "no answer" line, 0 car frames on
+bus 1 while on the OBD port means the switch worked; hundreds (the radars, about 480/s) mean bus 1 never left the
+harness. openpilot's own startup query showed that pattern: harness bus 1 went quiet while multiplexed.
+
+`park_probe_obd_test.py` repeats the startup query's conditions with openpilot stopped (panda in ELM327 mode,
+bus 1 on the OBD port): tester present, `10 03`, and if that answers, `28 83 01` with a 0x165 count, then `10 01`.
+Car on, in P. On the comma:
+`tmux kill-session -t comma; cd /data/openpilot; PYTHONPATH=/data/openpilot python3 tools/horizon/park_probe_obd_test.py; sudo reboot`

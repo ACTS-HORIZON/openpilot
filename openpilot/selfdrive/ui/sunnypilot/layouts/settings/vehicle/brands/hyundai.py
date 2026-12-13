@@ -89,6 +89,8 @@ class HyundaiSettings(BrandSettings):
     lines.append(tr("Parking unit address {}: {}").format(diag, "; ".join(st.get("diag_log") or []) or "--"))
     lines.append(tr("OBD port (bus 1): {}{}").format(
       tr("on") if st.get("obd_on") else tr("off"), tr(" (requested)") if st.get("obd_wanted") and not st.get("obd_on") else ""))
+    lines.append(tr("Bus 1 car frames, last 1 s: {}   replies from unit: {}").format(
+      st.get("bus1_frames_1s"), "; ".join(st.get("replies") or []) or "none"))
     lines.append(tr("0x165/0x16A from car, last 1 s: {}   before: {}   after quieting: {}").format(
       st.get("car_frames_1s"), st.get("car_frames_before"),
       "--" if st.get("car_frames_check") is None else st.get("car_frames_check")))
