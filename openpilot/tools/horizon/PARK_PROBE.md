@@ -78,8 +78,15 @@ Route 0000023f showed the OBD switch works (bus 1 car frames dropped to 0) but t
 while the startup query on the same drive got answers to `3E 00` and `22 F100`. The button
 **Settings > Vehicle > Startup-style Check** runs the SSH script's steps from inside openpilot: card asks pandad for
 the startup query's own mode (ELM327 safety, bus 1 on the OBD port, relay open; `HyundaiParkProbeElm` /
-`HyundaiParkProbeElmOn`), then 1 s baseline, `02 3E 00`, `02 10 03` (two tries), and if `50 03`: `03 28 83 01`, 3 s of
-0x165 counts with `3E 80`, `02 10 01`, 2 s count. If no `50 03`, one `10 03` on bus 0. Then pandad puts the car's
+`HyundaiParkProbeElmOn`), then 1 s baseline, `02 3E 00`, `02 10 03` (two tries), and if `50 03`: wait 50 ms, then one
+at a time until one is accepted: `28 83 01` (upstream/StarPilot disable_ecu), `28 03 01`, `28 01 01`, `85 02`,
+`28 03 01` again, `27 01` (seed read only, never a key), with `3E 80` each second. If one is accepted, 3 s of 0x165
+counts. Always restores: `28 00 01`, `85 01` if `85 02` was sent, `10 01`, then a 2 s count.
+
+Prior art (Dec 13): StarPilot and upstream flag the Ioniq 6 `CANFD_NO_RADAR_DISABLE` (its ADAS ECU answers 28 with
+`7F 28 22`), so neither has a working Ioniq 6 disable. Their 0x7B1 disable (blinker cars) is `10 03` + `28 83 01` at
+startup, then `3E 80` to 0x7B1 every 1 s. Collin's Jan 2026 patch (from WhoFP) says the disable must happen with the
+car on but not READY; run the check in both states. If no `50 03`, one `10 03` on bus 0. Then pandad puts the car's
 safety mode back. Results (steps, every 0x7B9 reply, verdict) go to `HyundaiParkStartupStatus` and the screen.
 Car in P only; leaving P stops it (waking the unit first). No steering frames. openpilot may show a "controls
 mismatch" or CAN alert while it runs. A car restart clears everything if anything looks off afterwards.

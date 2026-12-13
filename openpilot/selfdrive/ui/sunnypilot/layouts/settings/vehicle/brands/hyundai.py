@@ -132,9 +132,11 @@ class HyundaiSettings(BrandSettings):
       if ui_state.is_offroad():
         return tr("Turn the car on and wait for onroad.")
       return tr("Waiting for car...")
-    lines = [tr("Car in P. Talks to the parking unit the way openpilot does at startup (tester present, then 10 03) and, " +
-                "if it answers, quiets it for 3 s and wakes it. No steering frames. Takes about 8 s. openpilot may " +
-                "show an alert while it runs; it clears when the check ends. Screenshot this when it says Done.")]
+    lines = [tr("Car in P. Talks to the parking unit the way openpilot does at startup (tester present, then 10 03), " +
+                "then tries each known way to turn its frames off (StarPilot's 28 83 01, 28 03 01, 28 01 01, 85 02, " +
+                "a 27 01 seed read with no key), quiets it 3 s if one works, then restores everything. No steering " +
+                "frames. Takes about 10 s. Run it once with the car on but not READY, and once in READY. openpilot " +
+                "may show an alert while it runs; it clears when the check ends. Screenshot this when it says Done.")]
     if st.get("reason"):
       lines.append(tr("Reason: {}").format(st.get("reason")))
     if st.get("verdict"):
