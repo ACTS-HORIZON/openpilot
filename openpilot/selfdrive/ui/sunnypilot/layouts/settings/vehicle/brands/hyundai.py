@@ -85,7 +85,13 @@ class HyundaiSettings(BrandSettings):
     self.hunt_status_item.set_right_value(self._hunt_right_value)
     self.hunt_button = simple_button_item_sp(lambda: tr("Hunt"), callback=lambda: self._probe_command("hunt"), button_width=500)
 
-    self.items = [self.longitudinal_tuning_item, self.hunt_status_item, self.hunt_button, self.ign_status_item, self.ign_buttons,
+    # horizonpilot TEST: bus-0 reach test (parking handshake on bus 0, parking unit left running). Same card probe, mode "reach"
+    self.reach_status_item = ListItemSP(title=lambda: tr("Bus-0 Reach Test (parked)"), description=self._reach_description)
+    self.reach_status_item.set_right_value(self._reach_right_value)
+    self.reach_button = simple_button_item_sp(lambda: tr("Reach Test"), callback=lambda: self._probe_command("reach"), button_width=500)
+
+    self.items = [self.longitudinal_tuning_item, self.reach_status_item, self.reach_button,
+                  self.hunt_status_item, self.hunt_button, self.ign_status_item, self.ign_buttons,
                   self.probe_status_item, self.probe_buttons, self.probe_stop,
                   self.startup_status_item, self.startup_button,
                   self.precond_status_item, self.precond_buttons, self.precond_classic_item]
@@ -116,6 +122,54 @@ class HyundaiSettings(BrandSettings):
     lines.append(tr("Mode: {}   time {} s   startup mode {}").format(st.get("mode"), st.get("t"),
                                                                         tr("on") if st.get("elm_on") else tr("off")))
     lines += st.get("lines") or []
+    return "\n".join(lines)
+
+  def _reach_right_value(self) -> str:
+    st = self.probe_status
+    if st is None or st.get("mode") != "reach":
+      return ""
+    phase = st.get("phase")
+    if phase == "done" and (st.get("verdict") or "").startswith("REACHED"):
+      return tr("Reached")
+    if phase == "done":
+      return tr("No reaction")
+    return {"check": tr("Watching"), "sending": tr("Sending"), "winding_down": tr("Ending"),
+            "aborted": tr("Stopped"), "refused": tr("Not started")}.get(phase, "")
+
+  def _reach_description(self) -> str:
+    lines = [tr("Car in P, foot on the brake, hands OFF, wheel within 5 deg of center. Leaves the parking unit running " +
+                "(no diagnostics) and sends a parking handshake on bus 0 for about 6 s: ready, then 3 -> 4 -> 5 twice, " +
+                "asking for the angle the wheel is already at, so nothing should move. Watches the EPS's own parking " +
+                "mode (0x0EA b5, normally 0x43). If it changes at all, our bus-0 frames reach the steering and the test " +
+                "stops at once. Touching the wheel, leaving P or bus errors stop it. Screenshot when it says Reached, " +
+                "No reaction or Stopped. A car restart clears anything odd.")]
+    st = self.probe_status
+    if st is None:
+      lines.append(tr("Turn the car on and wait for onroad.") if ui_state.is_offroad() else tr("Waiting for car..."))
+      return "\n".join(lines)
+    if st.get("mode") != "reach":
+      lines.append(tr("EPS parking mode now: {}   parking frames from the car, last 1 s: {}").format(
+        st.get("eps_b5") or "--", st.get("car_frames_1s")))
+      return "\n".join(lines)
+    if st.get("verdict"):
+      lines.append(tr("VERDICT: {}").format(st.get("verdict")))
+    if st.get("reason"):
+      lines.append(tr("Reason: {}").format(st.get("reason")))
+    if st.get("phase") in ("sending", "winding_down"):
+      lines.append(tr("{} s  {}  state {}  request {} deg").format(st.get("t"), st.get("step"), st.get("state"), st.get("req")))
+    lines.append(tr("EPS parking mode: start {}  now {}").format(st.get("reach_b5") or "--", st.get("eps_b5") or "--"))
+    for c in st.get("eps_changes") or []:
+      lines.append("  " + c)
+    lines.append(tr("Sent (panda confirmed): 0x165 {}  0x16A {}   right after the car's frame: {}  on our own clock: {}").format(
+      st.get("tx_spas1"), st.get("tx_spas2"), st.get("lead_sent"), st.get("own_sent")))
+    lines.append(tr("Parking frames from the car, last 1 s: {} (before {})").format(st.get("car_frames_1s"), st.get("car_frames_before")))
+    if st.get("car_165_changes"):
+      lines.append(tr("Car's own 0x165 changed: {}").format("; ".join(st.get("car_165_changes"))))
+    lines.append(tr("Wheel now {} deg (start {}), biggest move {} deg, driver torque {}").format(
+      st.get("angle"), st.get("start_angle"), st.get("max_move"), st.get("torque")))
+    lines.append(tr("Bus 0 transmit errors: now {}  highest {}").format(st.get("bus0_tec"), st.get("bus0_tec_max")))
+    if st.get("phase") in ("sending", "done") and not st.get("tx_spas1") and (st.get("t") or 0) > 1.0:
+      lines.append(tr("WARNING: nothing transmitted. Panda blocked it or has old firmware."))
     return "\n".join(lines)
 
   def _ign_arm(self):
@@ -331,6 +385,10 @@ class HyundaiSettings(BrandSettings):
       self.precond_frame_format = ui_state.params.get("HyundaiPrecondFrameFormat")
       self.precond_classic_item.action_item.set_state(ui_state.params.get_bool("HyundaiPrecondClassicCan"))
 
+    self.reach_status_item.set_visible(self.precond_available)
+    self.reach_status_item.show_description(True)
+    self.reach_button.set_visible(self.precond_available)
+    self.reach_button.action_item.set_enabled(self.probe_status is not None)
     self.hunt_status_item.set_visible(self.precond_available)
     self.hunt_status_item.show_description(True)
     self.hunt_button.set_visible(self.precond_available)

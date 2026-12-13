@@ -32,6 +32,16 @@ Safety, in two layers:
   four frames above, only to 0x780-0x7BF.
 
 The parking ECU comes back by itself a few seconds after tester present stops, and always after a car restart.
+
+  reach: bus-0 reach test (Dec 13). No UDS, the parking unit keeps sending. The GV60's parking unit is not on E-CAN
+         (the gateway never routes 0x7B1 diagnostics there), so the 0x165 / 0x16A on bus 0 are likely gateway copies
+         and ours may never get to the steering. This sends a parking handshake on bus 0 anyway (ready, 3 -> 4 -> 5
+         twice, angle = the wheel angle at start, so nothing should move) and watches 0x0EA b5, the EPS's own parking
+         mode, which idles at 0x43. Any change = our bus-0 frames reach the steering; it stops at once. Counter lead:
+         each of our frames goes out right after a car frame, with the car's counter + 1, so a receiver that drops
+         repeated counters keeps ours and drops the car's next one, and our frames never start at the same moment as
+         the car's (two senders colliding on one ID is what took a bus down on an Ioniq 5 PE). Stops on bus-0
+         transmit errors too.
 """
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanData
@@ -72,6 +82,23 @@ WIND_DOWN_IDLE_S = 0.2
 CAR_FRAMES_ABORT = 5      # parking ECU frames seen while we send -> it woke up, stop
 HOLD_MAX_S = 600.         # the startup hold lets the unit go after this
 
+# Bus-0 reach test
+REACH_BASELINE_S = 1.0    # watch 0x0EA b5 and the car's 0x165 this long first
+REACH_MIN_CAR_FRAMES = 40 # car 0x165 + 0x16A in the last second needed to start (about 100 normally)
+REACH_LEAD_TIMEOUT_S = 0.06  # no car frame this long: send on our own 50 Hz clock with our own counter
+REACH_TEC_ABORT = 96      # bus 0 transmit error counter at or above this (error warning) -> stop
+REACH_SCHEDULE = [
+  (0.0, 1.0, "ready", 3),
+  (1.0, 1.06, "handshake", 4),
+  (1.06, 2.56, "active hold", 5),
+  (2.56, 3.56, "ready", 3),
+  (3.56, 3.62, "handshake", 4),
+  (3.62, 5.12, "active hold", 5),
+  (5.12, 5.42, "ready", 3),
+  (5.42, 5.62, "idle", 3),
+]
+REACH_END_S = REACH_SCHEDULE[-1][1]
+
 # Frame bodies copied from route 00000238--b9a422cad3 (bytes 0-1 checksum, byte 2 counter are filled in).
 # SPAS1: b3 0x48 idle / 0x4B parking system on, b11 bits 2-4 state, b12-13 angle (0.1 deg, signed, + = left), b14 0x02
 # SPAS2: b15 low nibble mirrors the state, b16 gear (bits 0-3) / turn signal (bits 5-7) request: always 0 here
@@ -110,6 +137,13 @@ def schedule_at(t: float) -> tuple[str, int, float]:
     if t0 <= t < t1:
       return step, state, o0 + (o1 - o0) * (t - t0) / (t1 - t0)
   return "end", 3, 0.
+
+
+def reach_at(t: float) -> tuple[str, int]:
+  for t0, t1, step, state in REACH_SCHEDULE:
+    if t0 <= t < t1:
+      return step, state
+  return "end", 3
 
 
 def path_name(path: tuple[int, bool]) -> str:
@@ -200,6 +234,20 @@ class ParkProbe:
     self.max_angle_move = 0.
 
     self.mdps_state: int | None = None
+    self.mdps_raw: int | None = None   # whole 0x0EA b5 (0x43 at rest)
+    self.reach_b5: int | None = None   # b5 at the start of the reach test
+    self.reach_verdict = ""
+    self.real_cnt: dict[int, int | None] = {SPAS1_ADDR: None, SPAS2_ADDR: None}
+    self.real_new = {SPAS1_ADDR: False, SPAS2_ADDR: False}
+    self.real_last_ns = {SPAS1_ADDR: 0, SPAS2_ADDR: 0}
+    self.own_next_ns = {SPAS1_ADDR: 0, SPAS2_ADDR: 0}
+    self.real_165: tuple[int, int] | None = None   # car 0x165 (b3, b11)
+    self.real_165_changes: list[str] = []
+    self.reach_sent = {"lead": 0, "own": 0}
+    self.bus0_tec = 0
+    self.bus0_tec_max = 0
+    self.bus0_busoff: int | None = None
+    self.bus0_busoff_start: int | None = None
     self.mdps_changes: list[str] = []
     self.mdps_max = 0
     self.handshake_ns = 0
@@ -223,13 +271,26 @@ class ParkProbe:
           if src == self.bus:
             self.car_frames += 1
             self._car_window += 1
+            if len(dat) > 2:
+              self.real_cnt[addr], self.real_new[addr], self.real_last_ns[addr] = dat[2], True, self.now_ns
+            if addr == SPAS1_ADDR and len(dat) > 11:
+              key = (dat[3], dat[11])
+              if key != self.real_165:
+                if self.real_165 is not None and self.mode == "reach" and self.phase in ("check", "sending", "winding_down") \
+                   and len(self.real_165_changes) < 8:
+                  self.real_165_changes.append(f"b3 {self.real_165[0]:#04x}->{key[0]:#04x} b11 {self.real_165[1]:#04x}->{key[1]:#04x}" +
+                                               f" @ {self._t_send():.2f}s")
+                self.real_165 = key
           elif src == self.bus + 128:
             self.tx_echoed[addr] += 1
         elif addr == MDPS_ADDR and src == self.bus and len(dat) > 5:
           st = dat[5] & 0xF
+          if dat[5] != self.mdps_raw:
+            if self.mdps_raw is not None and self.phase not in ("idle", "refused") and len(self.mdps_changes) < 20:
+              self.mdps_changes.append(f"{self.mdps_raw:#04x}->{dat[5]:#04x} @ {self._t_send():.2f}s")
+            self.mdps_raw = dat[5]
+            self.changed = True
           if st != self.mdps_state:
-            if self.mdps_state is not None and self.phase not in ("idle", "refused") and len(self.mdps_changes) < 20:
-              self.mdps_changes.append(f"{self.mdps_state}->{st} @ {self._t_send():.2f}s")
             if self.phase in ("sending", "winding_down"):
               self.mdps_max = max(self.mdps_max, st)
               if st == 5 and self.t5 is None and self.handshake_ns:
@@ -249,6 +310,13 @@ class ParkProbe:
               self.reply = "pending" if dat[3] == 0x78 else f"refused (NRC {dat[3]:#04x})"
         elif addr == self.diag_addr and src in (128, 129):
           self.tx_echoed["uds"] += 1
+
+  def update_bus0(self, tec: int, bus_off_cnt: int) -> None:
+    """Bus 0 health from pandaStates (card), for the reach test's error stop."""
+    self.bus0_tec = tec
+    self.bus0_busoff = bus_off_cnt
+    if self.phase in ("check", "sending", "winding_down") and self.mode == "reach":
+      self.bus0_tec_max = max(self.bus0_tec_max, tec)
 
   def update_state(self, CS) -> None:
     self.cs_gear = CS.gearShifter
@@ -274,8 +342,10 @@ class ParkProbe:
       if self.phase in ("diag", "check", "sending", "holding"):
         self._abort("stopped by you", now_nanos)
       return True
-    if cmd not in ("check", "start") or self.phase in ("diag", "check", "sending", "winding_down"):
+    if cmd not in ("check", "start", "reach") or self.phase in ("diag", "check", "sending", "winding_down"):
       return False
+    if cmd == "reach":
+      return self._start_reach(now_nanos)
     from_hold = self.phase == "holding"
 
     blockers = self._blockers()
@@ -321,6 +391,36 @@ class ParkProbe:
     self.a0 = self.cs_angle
     self.bus_idx, self.tries, self.reply, self.next_tx_ns = 0, 0, None, now_nanos
     self._set_phase("diag", now_nanos)
+    return True
+
+  def _start_reach(self, now_nanos: int) -> bool:
+    if self.phase == "holding":
+      self.reason = "Reach Test not started: the parking unit is held quiet, press Stop first (still holding)"
+      self.changed = True
+      return False
+    blockers = self._blockers()
+    if abs(self.cs_angle) > MAX_START_ANGLE:
+      blockers.append(f"wheel at {self.cs_angle:.1f} deg, center it")
+    if sum(self._car_1s) < REACH_MIN_CAR_FRAMES:
+      blockers.append(f"only {sum(self._car_1s)} parking frames from the car in the last second (needs it running)")
+    if self.mdps_raw is None:
+      blockers.append("no 0x0EA from the EPS yet")
+    if blockers:
+      self.phase, self.mode, self.reason = "refused", "reach", ", ".join(blockers)
+      self.changed = True
+      return False
+    self.mode, self.reason, self.reach_verdict = "reach", "", ""
+    self.from_hold, self.silenced, self.diag_log, self.replies = False, False, ["reach test: no UDS, parking unit keeps sending"], []
+    self.car_frames_check, self.car_frames_before = None, sum(self._car_1s)
+    self.tx_echoed = {SPAS1_ADDR: 0, SPAS2_ADDR: 0, "uds": 0}
+    self.mdps_changes, self.mdps_max, self.handshake_ns, self.t5 = [], 0, 0, None
+    self.max_angle_move, self.last = 0., {}
+    self.real_165_changes, self.reach_sent = [], {"lead": 0, "own": 0}
+    self.bus0_tec_max, self.bus0_busoff_start = self.bus0_tec, self.bus0_busoff
+    self.a0 = self.cs_angle
+    self.reach_b5 = self.mdps_raw
+    self.send_start_ns = 0
+    self._set_phase("check", now_nanos)
     return True
 
   def hold(self, now_nanos: int, addr: int = DEFAULT_DIAG_ADDR) -> None:
@@ -506,6 +606,20 @@ class ParkProbe:
 
   def _update_check(self, now_nanos: int) -> list[CanData]:
     t = (now_nanos - self.phase_start_ns) / 1e9
+    if self.mode == "reach":
+      if self.mdps_raw != self.reach_b5:
+        self.end_phase = "aborted"
+        self.reason = f"EPS parking mode moved by itself during the baseline ({self.reach_b5:#04x} -> {self.mdps_raw:#04x}), nothing sent"
+        self._set_phase("aborted", now_nanos)
+        return []
+      if t < REACH_BASELINE_S:
+        return []
+      self.send_start_ns = now_nanos
+      self.send_frame0 = self.frame
+      self.real_new = {SPAS1_ADDR: False, SPAS2_ADDR: False}
+      self.own_next_ns = {SPAS1_ADDR: now_nanos, SPAS2_ADDR: now_nanos}
+      self._set_phase("sending", now_nanos)
+      return self._update_sending(now_nanos)
     if t < CHECK_SETTLE_S:
       return []
     if not self.counting:
@@ -535,6 +649,8 @@ class ParkProbe:
 
   def _update_sending(self, now_nanos: int) -> list[CanData]:
     t = (now_nanos - self.send_start_ns) / 1e9
+    if self.mode == "reach":
+      return self._update_reach(now_nanos, t)
     if self.car_frames >= CAR_FRAMES_ABORT:
       self._abort(f"parking unit started sending again ({self.car_frames} frames)", now_nanos)
       return self._update_wind_down(now_nanos)
@@ -561,19 +677,68 @@ class ParkProbe:
       return []
     return self._spas(step, state, angle)
 
+  def _reach_problem(self) -> str:
+    if self.mdps_raw != self.reach_b5:
+      return "eps"
+    if self.bus0_busoff is not None and self.bus0_busoff_start is not None and self.bus0_busoff > self.bus0_busoff_start:
+      return f"panda bus 0 went bus-off (count {self.bus0_busoff_start} -> {self.bus0_busoff})"
+    if self.bus0_tec >= REACH_TEC_ABORT:
+      return f"bus 0 transmit errors at {self.bus0_tec}"
+    return ""
+
+  def _update_reach(self, now_nanos: int, t: float) -> list[CanData]:
+    problem = self._reach_problem()
+    if problem == "eps":
+      self.reach_verdict = (f"REACHED: EPS parking mode changed {self.reach_b5:#04x} -> {self.mdps_raw:#04x} at {t:.2f} s " +
+                            f"({self.last.get('step', '?')}). Our bus-0 frames get to the steering.")
+      self.end_phase, self.reason = "done", "EPS reacted, stopped at once"
+      self.wind_down_ns = now_nanos
+      self._set_phase("winding_down", now_nanos)
+      return self._update_wind_down(now_nanos)
+    if problem:
+      self._abort(problem, now_nanos)
+      return self._update_wind_down(now_nanos)
+    if t >= REACH_END_S:
+      self.end_phase = "done"
+      self._set_phase("done", now_nanos)
+      self._reach_finish()
+      return []
+    step, state = reach_at(t)
+    if state == 4 and not self.handshake_ns:
+      self.handshake_ns = now_nanos
+    if state >= 4:
+      self.max_angle_move = max(self.max_angle_move, abs(self.cs_angle - self.a0))
+    angle = max(-14.5, min(14.5, self.a0)) if state >= 4 else 0.
+    if step != self.last.get("step"):
+      self.changed = True
+    self.last = {"t": round(t, 2), "step": step, "state": state, "req": round(angle, 1)}
+    return self._spas(step, state, angle, lead=True)
+
+  def _reach_finish(self) -> None:
+    if self.reach_verdict:
+      return
+    moved = "" if self.max_angle_move < 1.0 else f" Wheel moved {self.max_angle_move:.1f} deg (hands?)."
+    car = f" The car's own 0x165 changed: {'; '.join(self.real_165_changes)}." if self.real_165_changes else ""
+    self.reach_verdict = (f"NO REACTION: EPS parking mode stayed {self.reach_b5:#04x} through ready, two handshakes and " +
+                          f"3 s active. From bus 0 our parking frames don't get to the steering, or it ignores them.{moved}{car}")
+
   def _update_wind_down(self, now_nanos: int) -> list[CanData]:
     t = (now_nanos - self.wind_down_ns) / 1e9
     self.counting = False
     if t >= WIND_DOWN_READY_S + WIND_DOWN_IDLE_S:
       self._set_phase(self.end_phase, now_nanos)
-      return []
-    if (self.frame - self.send_frame0) % 2:
+      if self.mode == "reach" and self.end_phase == "done":
+        self._reach_finish()
       return []
     step = "ready" if t < WIND_DOWN_READY_S else "idle"
     self.last = {**self.last, "step": f"wind down: {step}", "state": 3, "req": 0.}
+    if self.mode == "reach":
+      return self._spas(step, 3, 0., lead=True)
+    if (self.frame - self.send_frame0) % 2:
+      return []
     return self._spas(step, 3, 0.)
 
-  def _spas(self, step: str, state: int, angle: float) -> list[CanData]:
+  def _spas(self, step: str, state: int, angle: float, lead: bool = False) -> list[CanData]:
     s1 = bytearray(24)
     s1[3] = SPAS1_IDLE_B3 if step == "idle" else SPAS1_ON_B3
     s1[11] = (state & 0x7) << 2
@@ -588,7 +753,25 @@ class ParkProbe:
     else:
       s2 = bytearray(SPAS2_ACTIVE)
     s2[16] = 0  # never a gear or turn signal request (panda blocks it too)
-    return [self._finish(SPAS1_ADDR, s1), self._finish(SPAS2_ADDR, s2)]
+    if not lead:
+      return [self._finish(SPAS1_ADDR, s1), self._finish(SPAS2_ADDR, s2)]
+    out = []
+    for addr, dat in ((SPAS1_ADDR, s1), (SPAS2_ADDR, s2)):
+      fresh = self.real_cnt[addr] is not None and self.now_ns - self.real_last_ns[addr] < REACH_LEAD_TIMEOUT_S * 1e9
+      if fresh:
+        if not self.real_new[addr]:
+          continue
+        # right after the car's frame, with its counter + 1
+        self.real_new[addr] = False
+        self.counters[addr] = (self.real_cnt[addr] + 1) % 256
+        self.reach_sent["lead"] += 1
+      else:
+        if self.now_ns < self.own_next_ns[addr]:
+          continue
+        self.own_next_ns[addr] = self.now_ns + 20_000_000
+        self.reach_sent["own"] += 1
+      out.append(self._finish(addr, dat))
+    return out
 
   def _finish(self, addr: int, dat: bytearray) -> CanData:
     dat[2] = self.counters[addr]
@@ -628,4 +811,12 @@ class ParkProbe:
       "eps_max": self.mdps_max,
       "eps_t5": self.t5,
       "eps_changes": self.mdps_changes[-8:],
+      "eps_b5": None if self.mdps_raw is None else f"{self.mdps_raw:#04x}",
+      "reach_b5": None if self.reach_b5 is None else f"{self.reach_b5:#04x}",
+      "verdict": self.reach_verdict,
+      "lead_sent": self.reach_sent["lead"],
+      "own_sent": self.reach_sent["own"],
+      "car_165_changes": self.real_165_changes,
+      "bus0_tec": self.bus0_tec,
+      "bus0_tec_max": self.bus0_tec_max,
     }

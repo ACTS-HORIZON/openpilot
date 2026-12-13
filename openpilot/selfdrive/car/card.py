@@ -245,6 +245,10 @@ class Car:
     RD: structs.RadarDataT | None = self.RI.update(can_list)
 
     self.sm.update(0)
+    # horizonpilot TEST: bus 0 health for the parking probe's reach test (stops on transmit errors / bus-off)
+    if self.park_probe.available and self.sm.updated['pandaStates'] and len(self.sm['pandaStates']):
+      can0 = self.sm['pandaStates'][0].canState0
+      self.park_probe.update_bus0(can0.transmitErrorCnt, can0.busOffCnt)
 
     can_rcv_valid = len(can_strs) > 0
 
