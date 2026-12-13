@@ -1,0 +1,485 @@
+"""
+horizonpilot TEST: parked-only probe of the GV60 parking-assist steering path.
+
+Question: will the EPS follow a steering angle that the comma sends on the parking-assist frames (SPAS1 0x165,
+SPAS2 0x16A), the way it follows the parking ECU during Remote Smart Parking / parking assist? In route
+00000238--b9a422cad3 the EPS tracked those frames within a degree at a standstill.
+
+The parking ECU sends 0x165 / 0x16A itself at 50 Hz on E-CAN (bus 0), so it has to be quiet first, or the EPS
+would see two senders. This is the same trick upstream opendbc uses (CANFD_ENABLE_BLINKERS): UDS extended session
+(10 03), then "disable rx and tx, no reply" (28 83 01), then tester present (3E 80) to keep it that way. On the
+GV60 the parking ECU never answered the boot firmware query, so its address comes from a setting
+(HyundaiParkProbeDiag, default 7B1) and both buses 1 and 0 are tried.
+
+Started by writing HyundaiParkProbeCmd ("check", "start" or "stop"), from Settings > Vehicle or over SSH.
+card consumes it and writes HyundaiParkProbeStatus.
+
+  check: silence the parking ECU, count 0x165 / 0x16A from the car for 1 s, wake it again. Sends no steering frames.
+  start: the same, and if the car went quiet: idle frames (2 s), parking-ready frames (1 s), the 3 -> 4 -> 5
+         handshake (state 4 for 3 frames, as logged), then the angle request: hold, +5 deg, hold, back, -5 deg, hold, back (from the wheel angle at
+         start), then ready and idle frames, then wake the parking ECU. About 20 s.
+
+Safety, in two layers:
+- here: only in P, at a standstill, hands off, wheel within 5 deg of center. Leaving P, any speed, driver torque
+  over 120, the EPS dropping out of parking mode (state 7) or the parking ECU talking again end it early: a few
+  ready / idle frames, then the parking ECU is woken (10 01).
+- panda (opendbc HyundaiSafetyFlagsSP.PARK_PROBE): everything only at a standstill; a 0x165 steering request
+  (state 4 or 5) only hands off and |angle| <= 15 deg; 0x16A gear and turn signal byte must be 0; UDS only the
+  four frames above, only to 0x780-0x7BF.
+
+The parking ECU comes back by itself a few seconds after tester present stops, and always after a car restart.
+"""
+from opendbc.car import structs
+from opendbc.car.can_definitions import CanData
+from opendbc.car.hyundai.hyundaicanfd import CanBus, hkg_can_fd_checksum
+from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP
+
+GearShifter = structs.CarState.GearShifter  # card hands us the opendbc CarState, before capnp conversion
+
+SPAS1_ADDR = 0x165
+SPAS2_ADDR = 0x16A
+MDPS_ADDR = 0xEA
+
+DEFAULT_DIAG_ADDR = 0x7B1
+DIAG_ADDR_MIN, DIAG_ADDR_MAX = 0x780, 0x7BF  # panda allows UDS only here
+DIAG_BUS_ORDER = (1, 0)                      # 1 = the path the EPS answers firmware queries on, 0 = E-CAN
+
+UDS_EXT_SESSION = b"\x02\x10\x03"
+UDS_DEFAULT_SESSION = b"\x02\x10\x01"
+UDS_COMM_DISABLE = b"\x03\x28\x83\x01"       # disable rx + tx, normal messages, suppress the reply
+UDS_TESTER_PRESENT = b"\x02\x3e\x80"         # suppress the reply
+
+MAX_DRIVER_TORQUE = 120   # abort above this (panda blocks a request above 150)
+MAX_START_ANGLE = 5.0     # deg from center to allow a start
+MAX_SPEED = 0.05          # m/s
+STEP_DEG = 5.0
+
+DIAG_TRIES_PER_BUS = 3
+DIAG_REPLY_TIMEOUT_S = 0.25
+CHECK_SETTLE_S = 0.2      # after 28 83 01, before counting
+CHECK_WINDOW_S = 1.0
+TESTER_PRESENT_S = 1.0
+WIND_DOWN_READY_S = 0.3
+WIND_DOWN_IDLE_S = 0.2
+CAR_FRAMES_ABORT = 5      # parking ECU frames seen while we send -> it woke up, stop
+
+# Frame bodies copied from route 00000238--b9a422cad3 (bytes 0-1 checksum, byte 2 counter are filled in).
+# SPAS1: b3 0x48 idle / 0x4B parking system on, b11 bits 2-4 state, b12-13 angle (0.1 deg, signed, + = left), b14 0x02
+# SPAS2: b15 low nibble mirrors the state, b16 gear (bits 0-3) / turn signal (bits 5-7) request: always 0 here
+SPAS1_IDLE_B3, SPAS1_ON_B3 = 0x48, 0x4B
+#                              b0-2   b3-5     b6-7  b8-13             b14 b15 b16 b17 b18 b19 b20 b21 b22-23 b24-31
+SPAS2_IDLE = bytes.fromhex("000000 014115 0000 000000000000 02 03 00 00 00 00 50 00 0000 " + "00" * 8)
+SPAS2_READY = bytes.fromhex("000000 1a411a 0405 000000000000 02 13 00 00 00 00 50 00 300c " + "00" * 8)
+SPAS2_HANDSHAKE = bytes.fromhex("000000 1a411a 0405 000000000000 02 14 00 00 00 00 50 00 300c " + "00" * 8)
+SPAS2_ACTIVE = bytes.fromhex("000000 1a4115 0405 000000000000 02 15 00 00 06 00 50 00 0000 " + "00" * 8)
+assert len(SPAS2_IDLE) == len(SPAS2_READY) == len(SPAS2_HANDSHAKE) == len(SPAS2_ACTIVE) == 32
+assert SPAS2_IDLE[16] == SPAS2_READY[16] == SPAS2_HANDSHAKE[16] == SPAS2_ACTIVE[16] == 0
+
+# Sending schedule, seconds from the first frame: (t_start, t_end, step, spas1 state, angle offset from, to)
+# step: idle / ready / handshake / active. Angle is only sent in handshake and active.
+SCHEDULE = [
+  (0.0, 2.0, "idle", 3, 0., 0.),
+  (2.0, 3.0, "ready", 3, 0., 0.),
+  (3.0, 3.06, "handshake", 4, 0., 0.),
+  (3.06, 4.0, "active hold", 5, 0., 0.),
+  (4.0, 6.0, "active +5", 5, 0., STEP_DEG),
+  (6.0, 8.0, "active hold +5", 5, STEP_DEG, STEP_DEG),
+  (8.0, 10.0, "active back", 5, STEP_DEG, 0.),
+  (10.0, 12.0, "active -5", 5, 0., -STEP_DEG),
+  (12.0, 14.0, "active hold -5", 5, -STEP_DEG, -STEP_DEG),
+  (14.0, 16.0, "active back", 5, -STEP_DEG, 0.),
+  (16.0, 17.0, "active hold", 5, 0., 0.),
+  (17.0, 17.5, "ready", 3, 0., 0.),
+  (17.5, 18.0, "idle", 3, 0., 0.),
+]
+SCHEDULE_END_S = SCHEDULE[-1][1]
+
+
+def schedule_at(t: float) -> tuple[str, int, float]:
+  """(step, spas1 state, angle offset) at t seconds into sending."""
+  for t0, t1, step, state, o0, o1 in SCHEDULE:
+    if t0 <= t < t1:
+      return step, state, o0 + (o1 - o0) * (t - t0) / (t1 - t0)
+  return "end", 3, 0.
+
+
+def parse_diag_setting(raw) -> tuple[int, int | None] | str:
+  """'7B1', '0x7b1' or '1:7B1' (force bus 1) -> (addr, bus or None). A string means it is not valid."""
+  s = (raw or "").strip().lower() if isinstance(raw, str) else (raw.decode().strip().lower() if raw else "")
+  if not s:
+    return DEFAULT_DIAG_ADDR, None
+  bus = None
+  if ":" in s:
+    b, s = s.split(":", 1)
+    if b.strip() not in ("0", "1"):
+      return f"bus '{b}' must be 0 or 1"
+    bus = int(b)
+  try:
+    addr = int(s.strip(), 16)
+  except ValueError:
+    return f"address '{s}' is not hex"
+  if not DIAG_ADDR_MIN <= addr <= DIAG_ADDR_MAX:
+    return f"address {addr:#x} is outside 0x780-0x7BF"
+  return addr, bus
+
+
+def park_probe_available(CP, CP_SP) -> bool:
+  return CP.brand == "hyundai" and bool(CP_SP.safetyParam & HyundaiSafetyFlagsSP.PARK_PROBE)
+
+
+def uds_frame(addr: int, bus: int, payload: bytes) -> CanData:
+  return CanData(addr, payload.ljust(8, b"\x00"), bus)
+
+
+class ParkProbe:
+  """phase: idle -> diag -> check -> sending -> winding_down -> done / checked, or aborted / refused (with reason)"""
+
+  def __init__(self, CP, CP_SP):
+    self.available = park_probe_available(CP, CP_SP)
+    self.bus = CanBus(CP).ECAN if self.available else 0
+
+    self.phase = "idle"
+    self.mode = ""            # "check" or "start"
+    self.reason = ""
+    self.diag_addr = DEFAULT_DIAG_ADDR
+    self.diag_buses: list[int] = []
+    self.diag_bus: int | None = None  # the bus the parking ECU answered on
+    self.diag_log: list[str] = []
+    self.silenced = False
+    self.frame = 0
+
+    self.phase_start_ns = 0
+    self.next_tx_ns = 0
+    self.tries = 0
+    self.bus_idx = 0
+    self.reply: str | None = None
+
+    self.counting = False
+    self.car_frames = 0       # 0x165 / 0x16A from the car during the current count
+    self.car_frames_check: int | None = None
+    self.car_frames_before = 0  # last second before silencing, for comparison
+    self._car_1s: list[int] = []
+    self._car_window = 0
+
+    self.send_start_ns = 0
+    self.send_frame0 = 0
+    self.wind_down_ns = 0
+    self.end_phase = "done"
+    self.a0 = 0.
+    self.counters = {SPAS1_ADDR: 0, SPAS2_ADDR: 0}
+    self.tx_echoed = {SPAS1_ADDR: 0, SPAS2_ADDR: 0, "uds": 0}
+    self.last: dict = {}
+    self.max_angle_move = 0.
+
+    self.mdps_state: int | None = None
+    self.mdps_changes: list[str] = []
+    self.mdps_max = 0
+    self.handshake_ns = 0
+    self.t5: float | None = None   # seconds from handshake until the EPS showed 5
+
+    self.changed = True
+    self.cs_gear = None
+    self.cs_v = 0.
+    self.cs_torque = 0.
+    self.cs_angle = 0.
+    self.now_ns = 0
+
+  # *** inputs ***
+  def update_can(self, can_list) -> None:
+    if not self.available:
+      return
+    reply_addr = self.diag_addr + 8
+    for _, frames in can_list:
+      for addr, dat, src in frames:
+        if addr in (SPAS1_ADDR, SPAS2_ADDR):
+          if src == self.bus:
+            self.car_frames += 1
+            self._car_window += 1
+          elif src == self.bus + 128:
+            self.tx_echoed[addr] += 1
+        elif addr == MDPS_ADDR and src == self.bus and len(dat) > 5:
+          st = dat[5] & 0xF
+          if st != self.mdps_state:
+            if self.mdps_state is not None and self.phase not in ("idle", "refused") and len(self.mdps_changes) < 20:
+              self.mdps_changes.append(f"{self.mdps_state}->{st} @ {self._t_send():.2f}s")
+            if self.phase in ("sending", "winding_down"):
+              self.mdps_max = max(self.mdps_max, st)
+              if st == 5 and self.t5 is None and self.handshake_ns:
+                self.t5 = round((self.now_ns - self.handshake_ns) / 1e9, 2)
+            self.mdps_state = st
+            self.changed = True
+        elif addr == reply_addr and src in (0, 1) and len(dat) >= 4:
+          if self.phase == "diag" and self.bus_idx < len(self.diag_buses) and src == self.diag_buses[self.bus_idx]:
+            if dat[1] == 0x50 and dat[2] == 0x03:
+              self.reply = "ok"
+            elif dat[1] == 0x7F and dat[2] == 0x10:
+              self.reply = "pending" if dat[3] == 0x78 else f"refused (NRC {dat[3]:#04x})"
+        elif addr == self.diag_addr and src in (128, 129):
+          self.tx_echoed["uds"] += 1
+
+  def update_state(self, CS) -> None:
+    self.cs_gear = CS.gearShifter
+    self.cs_v = CS.vEgo
+    self.cs_torque = CS.steeringTorque
+    self.cs_angle = CS.steeringAngleDeg
+
+  # *** commands ***
+  def _blockers(self) -> list[str]:
+    out = []
+    if self.cs_gear != GearShifter.park:
+      out.append("not in P")
+    if abs(self.cs_v) > MAX_SPEED:
+      out.append("moving")
+    if abs(self.cs_torque) > MAX_DRIVER_TORQUE:
+      out.append("hands on wheel")
+    return out
+
+  def command(self, cmd: str, now_nanos: int, diag_setting=None) -> bool:
+    if not self.available:
+      return False
+    if cmd == "stop":
+      if self.phase in ("diag", "check", "sending"):
+        self._abort("stopped by you", now_nanos)
+      return True
+    if cmd not in ("check", "start") or self.phase in ("diag", "check", "sending", "winding_down"):
+      return False
+
+    blockers = self._blockers()
+    if cmd == "start" and abs(self.cs_angle) > MAX_START_ANGLE:
+      blockers.append(f"wheel at {self.cs_angle:.1f} deg, center it")
+    parsed = parse_diag_setting(diag_setting)
+    if isinstance(parsed, str):
+      blockers.append(f"diag setting: {parsed}")
+    if blockers:
+      self.phase, self.mode, self.reason = "refused", cmd, ", ".join(blockers)
+      self.changed = True
+      return False
+
+    self.diag_addr, forced_bus = parsed
+    self.diag_buses = [forced_bus] if forced_bus is not None else list(DIAG_BUS_ORDER)
+    self.mode, self.reason = cmd, ""
+    self.diag_bus, self.diag_log, self.silenced = None, [], False
+    self.car_frames_check, self.car_frames_before = None, sum(self._car_1s)
+    self.tx_echoed = {SPAS1_ADDR: 0, SPAS2_ADDR: 0, "uds": 0}
+    self.mdps_changes, self.mdps_max, self.handshake_ns, self.t5 = [], 0, 0, None
+    self.max_angle_move, self.last = 0., {}
+    self.a0 = self.cs_angle
+    self.bus_idx, self.tries, self.reply, self.next_tx_ns = 0, 0, None, now_nanos
+    self._set_phase("diag", now_nanos)
+    return True
+
+  def _set_phase(self, phase: str, now_nanos: int) -> None:
+    self.phase = phase
+    self.phase_start_ns = now_nanos
+    self.changed = True
+
+  def _abort(self, reason: str, now_nanos: int) -> None:
+    self.reason = reason
+    self.end_phase = "aborted"
+    if self.phase == "sending":
+      self.wind_down_ns = now_nanos
+      self._set_phase("winding_down", now_nanos)
+    else:
+      self._set_phase("aborted", now_nanos)
+
+  def _t_send(self) -> float:
+    if not self.send_start_ns or self.phase not in ("sending", "winding_down", "done", "aborted"):
+      return 0.
+    return (self.now_ns - self.send_start_ns) / 1e9
+
+  # *** output, once per control cycle (100 Hz) ***
+  def update(self, now_nanos: int) -> list[CanData]:
+    if not self.available:
+      return []
+    self.now_ns = now_nanos
+    self.frame += 1
+    out: list[CanData] = []
+
+    # 1 s rolling count of parking ECU frames, at 10 Hz
+    if self.frame % 10 == 0:
+      self._car_1s = (self._car_1s + [self._car_window])[-10:]
+      self._car_window = 0
+    if not self.counting:
+      self.car_frames = 0
+
+    if self.phase in ("diag", "check", "sending", "winding_down"):
+      blockers = self._blockers()
+      if blockers and self.phase in ("diag", "check", "sending"):
+        self._abort(", ".join(blockers), now_nanos)
+
+    if self.phase == "diag":
+      out += self._update_diag(now_nanos)
+    elif self.phase == "check":
+      out += self._update_check(now_nanos)
+    elif self.phase == "sending":
+      out += self._update_sending(now_nanos)
+    elif self.phase == "winding_down":
+      out += self._update_wind_down(now_nanos)
+
+    # keep the parking ECU quiet while we need it quiet
+    if self.silenced and self.phase in ("check", "sending", "winding_down") and now_nanos >= self.next_tx_ns:
+      out.append(uds_frame(self.diag_addr, self.diag_bus, UDS_TESTER_PRESENT))
+      self.next_tx_ns = now_nanos + int(TESTER_PRESENT_S * 1e9)
+
+    # done, checked or aborted with the parking ECU silenced: wake it now
+    if self.silenced and self.phase in ("done", "checked", "aborted"):
+      out.append(uds_frame(self.diag_addr, self.diag_bus, UDS_DEFAULT_SESSION))
+      self.silenced = False
+      self.diag_log.append("woke parking unit (10 01)")
+      self.changed = True
+    return out
+
+  def _update_diag(self, now_nanos: int) -> list[CanData]:
+    bus = self.diag_buses[self.bus_idx]
+    if self.reply == "ok":
+      self.diag_bus = bus
+      self.silenced = True
+      self.diag_log.append(f"{self.diag_addr:#x} on bus {bus} answered 10 03, sent 28 83 01")
+      self.counting, self.car_frames = False, 0
+      self.next_tx_ns = now_nanos + int(TESTER_PRESENT_S * 1e9)
+      self._set_phase("check", now_nanos)
+      return [uds_frame(self.diag_addr, bus, UDS_COMM_DISABLE)]
+    if self.reply == "pending":
+      self.reply = None
+      self.next_tx_ns = now_nanos + int(DIAG_REPLY_TIMEOUT_S * 1e9)
+      return []
+    refused = self.reply is not None
+    if refused:
+      self.diag_log.append(f"{self.diag_addr:#x} on bus {bus}: {self.reply}")
+      self.reply = None
+    elif now_nanos < self.next_tx_ns:
+      return []
+    if refused or self.tries >= DIAG_TRIES_PER_BUS:
+      if not refused:
+        self.diag_log.append(f"{self.diag_addr:#x} on bus {bus}: no answer")
+      self.bus_idx += 1
+      self.tries = 0
+      if self.bus_idx >= len(self.diag_buses):
+        buses = " or ".join(str(b) for b in self.diag_buses)
+        self.end_phase = "aborted"
+        self.reason = f"parking unit did not answer at {self.diag_addr:#x} on bus {buses}, nothing sent"
+        self._set_phase("aborted", now_nanos)
+        return []
+      bus = self.diag_buses[self.bus_idx]
+    self.tries += 1
+    self.next_tx_ns = now_nanos + int(DIAG_REPLY_TIMEOUT_S * 1e9)
+    return [uds_frame(self.diag_addr, bus, UDS_EXT_SESSION)]
+
+  def _update_check(self, now_nanos: int) -> list[CanData]:
+    t = (now_nanos - self.phase_start_ns) / 1e9
+    if t < CHECK_SETTLE_S:
+      return []
+    if not self.counting:
+      self.counting, self.car_frames = True, 0
+      return []
+    if t < CHECK_SETTLE_S + CHECK_WINDOW_S:
+      return []
+    self.counting = False
+    self.car_frames_check = self.car_frames
+    self.car_frames = 0
+    self.changed = True
+    if self.car_frames_check > 0:
+      self.end_phase = "aborted"
+      self.reason = f"parking unit still sent {self.car_frames_check} frames in 1 s after 28 83 01, nothing sent"
+      self._set_phase("aborted", now_nanos)
+      return []
+    if self.mode == "check":
+      self.end_phase = "checked"
+      self._set_phase("checked", now_nanos)
+      return []
+    self.send_start_ns = now_nanos
+    self.send_frame0 = self.frame
+    self.counting = True  # from here, any parking ECU frame means it woke up
+    self._set_phase("sending", now_nanos)
+    return self._update_sending(now_nanos)
+
+  def _update_sending(self, now_nanos: int) -> list[CanData]:
+    t = (now_nanos - self.send_start_ns) / 1e9
+    if self.car_frames >= CAR_FRAMES_ABORT:
+      self._abort(f"parking unit started sending again ({self.car_frames} frames)", now_nanos)
+      return self._update_wind_down(now_nanos)
+    if self.mdps_state == 7 and self.handshake_ns:
+      self._abort("EPS left parking mode (0x0EA state 7)", now_nanos)
+      return self._update_wind_down(now_nanos)
+    if t >= SCHEDULE_END_S:
+      self.end_phase = "done"
+      self._set_phase("done", now_nanos)
+      self.counting = False
+      return []
+
+    step, state, offset = schedule_at(t)
+    if state == 4 and not self.handshake_ns:
+      self.handshake_ns = now_nanos
+    if state >= 4:
+      self.max_angle_move = max(self.max_angle_move, abs(self.cs_angle - self.a0))
+    angle = max(-14.5, min(14.5, self.a0 + offset)) if state >= 4 else 0.
+    if step != self.last.get("step"):
+      self.changed = True
+    self.last = {"t": round(t, 2), "step": step, "state": state, "req": round(angle, 1)}
+    # 50 Hz, like the parking ECU
+    if (self.frame - self.send_frame0) % 2:
+      return []
+    return self._spas(step, state, angle)
+
+  def _update_wind_down(self, now_nanos: int) -> list[CanData]:
+    t = (now_nanos - self.wind_down_ns) / 1e9
+    self.counting = False
+    if t >= WIND_DOWN_READY_S + WIND_DOWN_IDLE_S:
+      self._set_phase(self.end_phase, now_nanos)
+      return []
+    if (self.frame - self.send_frame0) % 2:
+      return []
+    step = "ready" if t < WIND_DOWN_READY_S else "idle"
+    self.last = {**self.last, "step": f"wind down: {step}", "state": 3, "req": 0.}
+    return self._spas(step, 3, 0.)
+
+  def _spas(self, step: str, state: int, angle: float) -> list[CanData]:
+    s1 = bytearray(24)
+    s1[3] = SPAS1_IDLE_B3 if step == "idle" else SPAS1_ON_B3
+    s1[11] = (state & 0x7) << 2
+    s1[12:14] = int(round(angle * 10)).to_bytes(2, "little", signed=True)
+    s1[14] = 0x02
+    if step == "idle":
+      s2 = bytearray(SPAS2_IDLE)
+    elif step == "ready":
+      s2 = bytearray(SPAS2_READY)
+    elif step == "handshake":
+      s2 = bytearray(SPAS2_HANDSHAKE)
+    else:
+      s2 = bytearray(SPAS2_ACTIVE)
+    s2[16] = 0  # never a gear or turn signal request (panda blocks it too)
+    return [self._finish(SPAS1_ADDR, s1), self._finish(SPAS2_ADDR, s2)]
+
+  def _finish(self, addr: int, dat: bytearray) -> CanData:
+    dat[2] = self.counters[addr]
+    self.counters[addr] = (self.counters[addr] + 1) % 256
+    crc = hkg_can_fd_checksum(addr, None, dat)
+    dat[0], dat[1] = crc & 0xFF, crc >> 8
+    return CanData(addr, bytes(dat), self.bus)
+
+  def status(self) -> dict:
+    self.changed = False
+    return {
+      "phase": self.phase,
+      "mode": self.mode,
+      "reason": self.reason,
+      **self.last,
+      "diag_addr": f"{self.diag_addr:#x}",
+      "diag_bus": self.diag_bus,
+      "diag_log": self.diag_log[-4:],
+      "silenced": self.silenced,
+      "car_frames_1s": sum(self._car_1s),
+      "car_frames_before": self.car_frames_before,
+      "car_frames_check": self.car_frames_check,
+      "start_angle": round(self.a0, 1),
+      "angle": round(self.cs_angle, 1),
+      "max_move": round(self.max_angle_move, 1),
+      "torque": round(self.cs_torque, 0),
+      "tx_spas1": self.tx_echoed[SPAS1_ADDR],
+      "tx_spas2": self.tx_echoed[SPAS2_ADDR],
+      "tx_uds": self.tx_echoed["uds"],
+      "eps_state": self.mdps_state,
+      "eps_max": self.mdps_max,
+      "eps_t5": self.t5,
+      "eps_changes": self.mdps_changes[-8:],
+    }

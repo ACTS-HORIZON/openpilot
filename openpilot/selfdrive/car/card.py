@@ -25,7 +25,7 @@ from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_cap
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
 from openpilot.sunnypilot.selfdrive.car.hyundai_precond import PrecondRequester
-from openpilot.sunnypilot.selfdrive.car.hyundai_angle_probe import AngleProbe
+from openpilot.sunnypilot.selfdrive.car.hyundai_park_probe import ParkProbe
 
 REPLAY = "REPLAY" in os.environ
 
@@ -185,11 +185,11 @@ class Car:
     self.precond_status_last_put = 0.
     self.params.remove("HyundaiPrecondStatus")
 
-    # horizonpilot TEST: parked-only EPS angle interface probe (0xCB), driven by the HyundaiAngleProbeCmd param
-    self.angle_probe = AngleProbe(self.CP, self.CP_SP)
-    self.angle_probe_cmd: str | None = None
-    self.angle_probe_status_last_put = 0.
-    self.params.remove("HyundaiAngleProbeStatus")
+    # horizonpilot TEST: parked-only parking-assist steering probe (UDS + 0x165 / 0x16A), driven by HyundaiParkProbeCmd
+    self.park_probe = ParkProbe(self.CP, self.CP_SP)
+    self.park_probe_cmd: tuple[str, str | None] | None = None
+    self.park_probe_status_last_put = 0.
+    self.params.remove("HyundaiParkProbeStatus")
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
@@ -203,12 +203,12 @@ class Car:
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
     can_list = can_capnp_to_list(can_strs)
     self.precond.update_can(can_list)
-    self.angle_probe.update_can(can_list)
+    self.park_probe.update_can(can_list)
 
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
     CS_SP = convert_to_capnp(CS_SP)
-    self.angle_probe.update_state(CS)
+    self.park_probe.update_state(CS)
 
     # Update radar tracks from CAN
     RD: structs.RadarDataT | None = self.RI.update(can_list)
@@ -300,14 +300,14 @@ class Car:
         cloudlog.event("precond command", cmd=precond_cmd, accepted=accepted, available=self.precond.available)
       can_sends = can_sends + self.precond.update(now_nanos)
 
-      # horizonpilot TEST: angle interface probe, one 0xCB frame per cycle while running
-      angle_probe_cmd, self.angle_probe_cmd = self.angle_probe_cmd, None
-      if angle_probe_cmd is not None:
-        accepted = self.angle_probe.command(angle_probe_cmd, now_nanos)
-        cloudlog.event("angle probe command", cmd=angle_probe_cmd, accepted=accepted, available=self.angle_probe.available,
-                       status=self.angle_probe.status())
-        self.angle_probe.changed = True
-      can_sends = can_sends + self.angle_probe.update(now_nanos)
+      # horizonpilot TEST: parking-assist steering probe (UDS frames, then 0x165 / 0x16A at 50 Hz while sending)
+      park_probe_cmd, self.park_probe_cmd = self.park_probe_cmd, None
+      if park_probe_cmd is not None:
+        accepted = self.park_probe.command(park_probe_cmd[0], now_nanos, park_probe_cmd[1])
+        cloudlog.event("park probe command", cmd=park_probe_cmd[0], diag=park_probe_cmd[1], accepted=accepted,
+                       available=self.park_probe.available, status=self.park_probe.status())
+        self.park_probe.changed = True
+      can_sends = can_sends + self.park_probe.update(now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
@@ -347,22 +347,22 @@ class Car:
           self.params.put("HyundaiPrecondStatus", self.precond.status(int(now * 1e9)))
           self.precond_status_last_put = now
 
-      # horizonpilot TEST: angle probe command and status, on change or 2 Hz while running
-      if self.angle_probe.available:
-        probe_cmd = self.params.get("HyundaiAngleProbeCmd")
+      # horizonpilot TEST: park probe command and status, on change or 4 Hz while running
+      if self.park_probe.available:
+        probe_cmd = self.params.get("HyundaiParkProbeCmd")
         if probe_cmd:
-          self.params.remove("HyundaiAngleProbeCmd")
-          self.angle_probe_cmd = probe_cmd.strip().lower()
+          self.params.remove("HyundaiParkProbeCmd")
+          self.park_probe_cmd = (probe_cmd.strip().lower(), self.params.get("HyundaiParkProbeDiag"))
 
         now = time.monotonic()
-        running = self.angle_probe.phase == "running"
-        if self.angle_probe.changed or (running and now - self.angle_probe_status_last_put > 0.5) or \
-           now - self.angle_probe_status_last_put > 2.0:
-          st = self.angle_probe.status()
-          self.params.put("HyundaiAngleProbeStatus", st)
-          if running or st["phase"] in ("done", "aborted"):
-            cloudlog.event("angle probe status", **st)
-          self.angle_probe_status_last_put = now
+        running = self.park_probe.phase in ("diag", "check", "sending", "winding_down")
+        if self.park_probe.changed or (running and now - self.park_probe_status_last_put > 0.25) or \
+           now - self.park_probe_status_last_put > 2.0:
+          st = self.park_probe.status()
+          self.params.put("HyundaiParkProbeStatus", st)
+          if running or st["phase"] in ("done", "checked", "aborted"):
+            cloudlog.event("park probe status", **st)
+          self.park_probe_status_last_put = now
 
       time.sleep(0.1)
 

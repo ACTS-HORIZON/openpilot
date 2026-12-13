@@ -9,7 +9,7 @@ import time
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.vehicle.brands.base import BrandSettings
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr
-from openpilot.system.ui.sunnypilot.widgets.list_view import ListItemSP, dual_button_item_sp, multiple_button_item_sp, toggle_item_sp
+from openpilot.system.ui.sunnypilot.widgets.list_view import ListItemSP, dual_button_item_sp, multiple_button_item_sp, simple_button_item_sp, toggle_item_sp
 from opendbc.car.hyundai.values import CAR, UNSUPPORTED_LONGITUDINAL_CAR
 
 
@@ -42,30 +42,33 @@ class HyundaiSettings(BrandSettings):
       callback=lambda state: ui_state.params.put_bool("HyundaiPrecondClassicCan", state),
     )
 
-    # horizonpilot TEST: parked-only steering angle interface probe (0xCB). card runs it, writes HyundaiAngleProbeStatus
+    # horizonpilot TEST: parked-only parking-assist steering probe (0x165 / 0x16A). card runs it, writes HyundaiParkProbeStatus
     self.probe_status: dict | None = None
-    self.probe_status_item = ListItemSP(title=lambda: tr("Steering Angle Probe (parked test)"), description=self._probe_description)
+    self.probe_diag = ""
+    self.probe_status_item = ListItemSP(title=lambda: tr("Parking Steering Probe (parked test)"), description=self._probe_description)
     self.probe_status_item.set_right_value(self._probe_right_value)
     self.probe_buttons = dual_button_item_sp(
-      left_text=lambda: tr("Start"),
-      left_callback=lambda: self._probe_command("start"),
-      right_text=lambda: tr("Stop"),
-      right_callback=lambda: self._probe_command("stop"),
+      left_text=lambda: tr("Quiet Check Only"),
+      left_callback=lambda: self._probe_command("check"),
+      right_text=lambda: tr("Full Test"),
+      right_callback=lambda: self._probe_command("start"),
     )
+    self.probe_stop = simple_button_item_sp(lambda: tr("Stop"), callback=lambda: self._probe_command("stop"))
 
-    self.items = [self.longitudinal_tuning_item, self.probe_status_item, self.probe_buttons,
+    self.items = [self.longitudinal_tuning_item, self.probe_status_item, self.probe_buttons, self.probe_stop,
                   self.precond_status_item, self.precond_buttons, self.precond_classic_item]
 
   def _probe_command(self, cmd: str):
-    ui_state.params.put("HyundaiAngleProbeCmd", cmd)
+    ui_state.params.put("HyundaiParkProbeCmd", cmd)
     self.precond_status_read_t = 0.  # refresh right away
 
   def _probe_right_value(self) -> str:
     st = self.probe_status
     if st is None:
       return ""
-    return {"idle": tr("Ready"), "running": tr("Running"), "done": tr("Done"),
-            "aborted": tr("Aborted"), "refused": tr("Not started")}.get(st.get("phase"), "")
+    return {"idle": tr("Ready"), "diag": tr("Quieting"), "check": tr("Checking"), "sending": tr("Sending"),
+            "winding_down": tr("Ending"), "done": tr("Done"), "checked": tr("Checked"),
+            "aborted": tr("Stopped"), "refused": tr("Not started")}.get(st.get("phase"), "")
 
   def _probe_description(self) -> str:
     st = self.probe_status
@@ -73,21 +76,30 @@ class HyundaiSettings(BrandSettings):
       if ui_state.is_offroad():
         return tr("Turn the car on and wait for onroad.")
       return tr("Waiting for car... (needs this branch's panda firmware)")
-    lines = [tr("Car in P, hands OFF the wheel, wheel near center. Runs ~31 s: +5 deg, 0, -5 deg, 0, then +5 again. " +
-                "Touching the wheel or leaving P stops it.")]
+    lines = [tr("Car in P, foot on the brake, hands OFF the wheel, wheel near center. Quiet Check Only: silences the " +
+                "parking unit, counts its frames for 1 s, wakes it. Full Test: the same, then sends the parking " +
+                "steering frames for ~18 s (+5 deg, back, -5 deg, back). Touching the wheel or leaving P stops it. " +
+                "Parking sensors and parking assist are off during the test; everything comes back a few seconds " +
+                "after it ends, and always after you turn the car off and on.")]
     phase = st.get("phase")
     if phase in ("refused", "aborted") and st.get("reason"):
       lines.append(tr("Reason: {}").format(st.get("reason")))
-    if phase == "running":
-      lines.append(tr("{} s  {}  request {} deg  gain {}").format(st.get("t"), st.get("seg"), st.get("req"), st.get("gain")))
+    diag = self.probe_diag or "7B1 (default)"
+    lines.append(tr("Parking unit address {}: {}").format(diag, "; ".join(st.get("diag_log") or []) or "--"))
+    lines.append(tr("0x165/0x16A from car, last 1 s: {}   before: {}   after quieting: {}").format(
+      st.get("car_frames_1s"), st.get("car_frames_before"),
+      "--" if st.get("car_frames_check") is None else st.get("car_frames_check")))
+    if phase in ("sending", "winding_down"):
+      lines.append(tr("{} s  {}  state {}  request {} deg").format(st.get("t"), st.get("step"), st.get("state"), st.get("req")))
     lines.append(tr("Wheel now {} deg (start {}), biggest move {} deg, driver torque {}").format(
       st.get("angle"), st.get("start_angle"), st.get("max_move"), st.get("torque")))
-    lines.append(tr("Frames sent (panda confirmed): {}   0xCB from car: {}").format(st.get("tx_echoed"), st.get("car_0xcb")))
-    mdps = st.get("mdps") or {}
-    lines.append(tr("0x0EA  b5 {}  b15 {}  b18 {}").format(mdps.get("b5", "--"), mdps.get("b15", "--"), mdps.get("b18", "--")))
-    for c in st.get("mdps_changes") or []:
+    lines.append(tr("EPS parking mode (0x0EA b5): now {}  highest {}  reached 5 after {} s").format(
+      st.get("eps_state"), st.get("eps_max"), "--" if st.get("eps_t5") is None else st.get("eps_t5")))
+    for c in st.get("eps_changes") or []:
       lines.append("  " + c)
-    if phase in ("running", "done") and not st.get("tx_echoed") and (st.get("t") or 0) > 1.0:
+    lines.append(tr("Frames sent (panda confirmed): 0x165 {}  0x16A {}  diag {}").format(
+      st.get("tx_spas1"), st.get("tx_spas2"), st.get("tx_uds")))
+    if phase in ("sending", "done") and not st.get("tx_spas1") and (st.get("t") or 0) > 1.0:
       lines.append(tr("WARNING: nothing transmitted. Panda blocked it or has old firmware."))
     return "\n".join(lines)
 
@@ -168,7 +180,8 @@ class HyundaiSettings(BrandSettings):
     if self.precond_available and time.monotonic() - self.precond_status_read_t > 0.5:
       self.precond_status_read_t = time.monotonic()
       self.precond_status = None if ui_state.is_offroad() else ui_state.params.get("HyundaiPrecondStatus")
-      self.probe_status = None if ui_state.is_offroad() else ui_state.params.get("HyundaiAngleProbeStatus")
+      self.probe_status = None if ui_state.is_offroad() else ui_state.params.get("HyundaiParkProbeStatus")
+      self.probe_diag = ui_state.params.get("HyundaiParkProbeDiag") or ""
       self.precond_frame_format = ui_state.params.get("HyundaiPrecondFrameFormat")
       self.precond_classic_item.action_item.set_state(ui_state.params.get_bool("HyundaiPrecondClassicCan"))
 
@@ -178,6 +191,7 @@ class HyundaiSettings(BrandSettings):
     probe_ready = self.probe_status is not None
     self.probe_buttons.action_item.left_button.set_enabled(probe_ready)
     self.probe_buttons.action_item.right_button.set_enabled(probe_ready)
+    self.probe_stop.set_visible(self.precond_available)
 
     self.precond_status_item.set_visible(self.precond_available)
     self.precond_status_item.show_description(True)

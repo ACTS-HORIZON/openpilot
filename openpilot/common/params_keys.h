@@ -246,8 +246,9 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"HyundaiPrecondStatus", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, JSON}},  // horizonpilot: written by card
     {"HyundaiPrecondClassicCan", {CLEAR_ON_MANAGER_START, BOOL}},  // horizonpilot: send 0xC7 on bus 0 as classic CAN (pandad)
     {"HyundaiPrecondFrameFormat", {CLEAR_ON_MANAGER_START, JSON}},  // horizonpilot: 0xC7 frame formats seen by pandad
-    {"HyundaiAngleProbeCmd", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, STRING}},  // horizonpilot TEST: "start" / "stop"
-    {"HyundaiAngleProbeStatus", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, JSON}},  // horizonpilot TEST: written by card
+    {"HyundaiParkProbeCmd", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, STRING}},  // horizonpilot TEST: "check" / "start" / "stop"
+    {"HyundaiParkProbeStatus", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, JSON}},  // horizonpilot TEST: written by card
+    {"HyundaiParkProbeDiag", {PERSISTENT, STRING}},  // horizonpilot TEST: parking ECU diag address, "7B1" or "1:7B1" (bus:addr)
     {"SubaruStopAndGo", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"SubaruStopAndGoManualParkingBrake", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TeslaCoopSteering", {PERSISTENT | BACKUP, BOOL, "0"}},

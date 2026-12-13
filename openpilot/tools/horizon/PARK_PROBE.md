@@ -1,0 +1,56 @@
+# GV60 parking-assist steering probe (parked test)
+
+Test branch only. Question: will the EPS follow a steering angle the comma sends on the parking-assist frames
+(SPAS1 0x165, SPAS2 0x16A)? In route 00000238--b9a422cad3 the EPS tracked the parking ECU's angle within ~1 deg,
+up to 117 Nm. The 0xCB lane-keeping angle command was tried first (routes 0000023c/0000023d): the EPS ignored it.
+
+## How it works
+The parking ECU sends 0x165 / 0x16A itself at 50 Hz on E-CAN (bus 0), the same bus the comma sends on. It has to
+go quiet first, or the EPS sees two senders. Same trick as upstream opendbc's CANFD_ENABLE_BLINKERS:
+UDS `10 03` (extended session), `28 83 01` (stop sending and receiving, no reply), then `3E 80` (tester present)
+every second to keep it quiet. The GV60 parking ECU never answered the boot firmware query, so the address is a
+setting and both buses are tried (1 first, then 0).
+
+- Panda (opendbc branch `claude/project-thread-310mym`, flag PARK_PROBE = 64, set on the GV60):
+  - everything only at a standstill
+  - 0x165 steering request (b11 state 4 or 5) only with driver torque within 150 and |angle| <= 15 deg
+  - 0x16A b16 (gear request bits 0-3, turn signal request bits 5-7) must be 0, always
+  - UDS only `10 03`, `10 01`, `28 83 01`, `3E 80`, only to 0x780-0x7BF, bus 0 or 1
+- card (`sunnypilot/selfdrive/car/hyundai_park_probe.py`), command param `HyundaiParkProbeCmd`:
+  - `check`: quiet the parking ECU, count 0x165 / 0x16A from the car for 1 s, wake it (`10 01`). No steering frames.
+  - `start`: the same, then if the car went quiet, 18 s of frames at 50 Hz copied from route 238:
+    idle 2 s, parking ready 1 s, handshake (state 4, 3 frames), active (state 5): hold, +5 deg, hold, back,
+    -5 deg, hold, back, hold (2.5 deg/s, from the wheel angle at start), ready 0.5 s, idle 0.5 s, then `10 01`.
+  - only starts in P, stopped, hands off, wheel within 5 deg of center. Ends early on leaving P, any speed,
+    driver torque over 120, EPS state 7 (left parking mode) or the parking ECU sending again.
+- Settings > Vehicle: "Parking Steering Probe (parked test)", buttons Quiet Check Only / Full Test / Stop, live status.
+
+Diag address setting (`HyundaiParkProbeDiag`, default `7B1`): `7B1` tries bus 1 then 0, `0:7B1` forces bus 0.
+Must be 0x780-0x7BF (panda limit). Set over SSH:
+`echo -n "7B1" > /data/params/d/HyundaiParkProbeDiag`
+
+## Run
+1. Settings > Software: target branch `claude/project-thread-310mym`, let it download and build, reboot.
+   The panda firmware changed, so it reflashes on start.
+2. Car on (READY), in P, foot on the brake, wait for onroad. Wheel near center, hands off.
+3. Settings > Vehicle, scroll to the probe row. Tap **Quiet Check Only** first.
+   - "Checked" and "after quieting: 0" means the parking unit went quiet. Go to step 4.
+   - "did not answer" means the address is wrong: set it from the scan and try again.
+   - "still sent N frames" means it answered but kept talking: stop here and send me the route.
+4. Tap **Full Test**. Watch the wheel for ~20 s. It should turn about 5 deg left, back, 5 deg right, back.
+5. Note the time. SSH status: `cat /data/params/d/HyundaiParkProbeStatus`.
+
+During the test the parking sensors and parking assist are off, and the cluster may show a parking warning.
+Everything comes back a few seconds after the test ends, and always after a car restart.
+
+## Reading it
+| You see | Meaning |
+|---|---|
+| Wheel turns +5 / -5, EPS parking mode reached 5 | The EPS takes angle from us on the parking path. Big find. |
+| EPS mode 3 -> 4 -> 5, wheel still | The EPS accepted the handshake but wants something else (gear, speed, a 0x16A field) |
+| EPS mode stays 3 | It ignored the handshake (in P, or a missing field) |
+| EPS mode 7 | It accepted, then cancelled; the timing says why |
+| Frames sent 0 | Panda blocked it or old firmware |
+
+## Revert
+Settings > Software: target branch back to `claude/confident-einstein-en596q`, reboot.
