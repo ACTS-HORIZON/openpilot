@@ -28,7 +28,7 @@ Safety, in two layers:
   over 120, the EPS dropping out of parking mode (state 7) or the parking ECU talking again end it early: a few
   ready / idle frames, then the parking ECU is woken (10 01).
 - panda (opendbc HyundaiSafetyFlagsSP.PARK_PROBE): everything only at a standstill; a 0x165 steering request
-  (state 4 or 5) only hands off and |angle| <= 15 deg; 0x16A gear and turn signal byte must be 0; UDS only the
+  (state 4 or 5) only hands off and |angle| <= 15 deg; 0x16A never a gear request (turn signal bits allowed); UDS only the
   four frames above, only to 0x780-0x7BF.
 
 The parking ECU comes back by itself a few seconds after tester present stops, and always after a car restart.
@@ -49,6 +49,12 @@ The parking ECU comes back by itself a few seconds after tester present stops, a
          back, then ready / idle. It needs the EPS to reach 5 (active) within 0.5 s of the handshake and stay at 5:
          any drop, 7, the wheel more than 8 deg from where it started, hands, leaving P or bus errors stop it. Answers
          whether the EPS holds active mode and follows our angle while the real unit's frames are still on the bus.
+         Result Dec 13, try 1: NOT ACTIVE, 0x43 -> 0x44 at 1.03 s, back to 0x43 at 1.09 s, 30 ms after our first state-5
+         frame. Diff against all 3 real activations in route 238 (seg 5 333.2 s, seg 6 378.4 s and 401.1 s): SPAS1 and
+         the 3 -> 4 -> 5 timing matched, but the real SPAS2 keeps its handshake form (b5 0x1a, b15 0x14, b22-23 30 0c)
+         after SPAS1 says 5 and only switches to active (b5 0x15, b15 0x15, b18 0x06) 30-60 ms after the EPS shows 5;
+         we switched both at once. The real SPAS2 also carries a turn signal request in b16 (0x80 / 0x60) from before
+         the handshake, and SPAS1 b12-13 carries the wheel angle in every state. Try 2 copies all three.
 """
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanData
@@ -127,7 +133,8 @@ ANGLE_MAX_MOVE = 8.0        # wheel this far from the start angle -> stop (we as
 
 # Frame bodies copied from route 00000238--b9a422cad3 (bytes 0-1 checksum, byte 2 counter are filled in).
 # SPAS1: b3 0x48 idle / 0x4B parking system on, b11 bits 2-4 state, b12-13 angle (0.1 deg, signed, + = left), b14 0x02
-# SPAS2: b15 low nibble mirrors the state, b16 gear (bits 0-3) / turn signal (bits 5-7) request: always 0 here
+# SPAS2: b15 low nibble mirrors the state, b16 gear (bits 0-3) / turn signal (bits 5-7) request. The reach test
+#        sends 0; the angle test sends turn signal 4 (0x80) like the real unit, never a gear request.
 SPAS1_IDLE_B3, SPAS1_ON_B3 = 0x48, 0x4B
 #                              b0-2   b3-5     b6-7  b8-13             b14 b15 b16 b17 b18 b19 b20 b21 b22-23 b24-31
 SPAS2_IDLE = bytes.fromhex("000000 014115 0000 000000000000 02 03 00 00 00 00 50 00 0000 " + "00" * 8)
@@ -136,6 +143,7 @@ SPAS2_HANDSHAKE = bytes.fromhex("000000 1a411a 0405 000000000000 02 14 00 00 00 
 SPAS2_ACTIVE = bytes.fromhex("000000 1a4115 0405 000000000000 02 15 00 00 06 00 50 00 0000 " + "00" * 8)
 assert len(SPAS2_IDLE) == len(SPAS2_READY) == len(SPAS2_HANDSHAKE) == len(SPAS2_ACTIVE) == 32
 assert SPAS2_IDLE[16] == SPAS2_READY[16] == SPAS2_HANDSHAKE[16] == SPAS2_ACTIVE[16] == 0
+SPAS2_BLINKER = 0x80  # real unit: 0x80 (or 0x60) in b16 from before the handshake through active, in all 3 logged runs
 
 # Sending schedule, seconds from the first frame: (t_start, t_end, step, spas1 state, angle offset from, to)
 # step: idle / ready / handshake / active. Angle is only sent in handshake and active.
@@ -792,11 +800,15 @@ class ParkProbe:
       move = self.cs_angle - self.a0
       self.max_angle_move = max(self.max_angle_move, abs(move))
       self.angle_max, self.angle_min = max(self.angle_max, move), min(self.angle_min, move)
-    angle = max(-14.5, min(14.5, self.a0 + offset)) if state >= 4 else 0.
+    # as logged: SPAS1 carries the wheel angle in every state, not only when steering
+    angle = max(-14.5, min(14.5, self.a0 + offset if state >= 4 else self.cs_angle))
+    # as logged (3 of 3 runs): SPAS2 stays in its handshake form after SPAS1 says 5, and only switches to its active
+    # form once the EPS itself shows 5. The first Angle Test switched both together and the EPS fell back to 3.
+    s2_step = "handshake" if state == 5 and self.t5 is None else None
     if step != self.last.get("step"):
       self.changed = True
     self.last = {"t": round(t, 2), "step": step, "state": state, "req": round(angle, 1)}
-    return self._spas(step, state, angle, lead=True)
+    return self._spas(step, state, angle, lead=True, s2_step=s2_step, blinker=True)
 
   def _angle_finish(self) -> None:
     if self.reach_verdict:
@@ -836,21 +848,24 @@ class ParkProbe:
       return []
     return self._spas(step, 3, 0.)
 
-  def _spas(self, step: str, state: int, angle: float, lead: bool = False) -> list[CanData]:
+  def _spas(self, step: str, state: int, angle: float, lead: bool = False, s2_step: str | None = None,
+            blinker: bool = False) -> list[CanData]:
     s1 = bytearray(24)
     s1[3] = SPAS1_IDLE_B3 if step == "idle" else SPAS1_ON_B3
     s1[11] = (state & 0x7) << 2
     s1[12:14] = int(round(angle * 10)).to_bytes(2, "little", signed=True)
     s1[14] = 0x02
-    if step == "idle":
+    s2_step = s2_step or step
+    if s2_step == "idle":
       s2 = bytearray(SPAS2_IDLE)
-    elif step == "ready":
+    elif s2_step == "ready":
       s2 = bytearray(SPAS2_READY)
-    elif step == "handshake":
+    elif s2_step == "handshake":
       s2 = bytearray(SPAS2_HANDSHAKE)
     else:
       s2 = bytearray(SPAS2_ACTIVE)
-    s2[16] = 0  # never a gear or turn signal request (panda blocks it too)
+    # never a gear request (panda blocks bits 0-4); the angle test sets the turn signal request like the real unit
+    s2[16] = SPAS2_BLINKER if blinker and s2_step != "idle" else 0
     if not lead:
       return [self._finish(SPAS1_ADDR, s1), self._finish(SPAS2_ADDR, s2)]
     out = []

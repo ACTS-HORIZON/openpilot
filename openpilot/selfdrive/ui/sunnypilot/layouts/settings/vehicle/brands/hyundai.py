@@ -158,7 +158,8 @@ class HyundaiSettings(BrandSettings):
                 "the angle the wheel is at, then +5 deg, back, -5 deg, back. THE WHEEL WILL TURN by itself, up to 5 deg " +
                 "each way: keep hands and knees clear. Stops if the EPS doesn't go active or drops out, the wheel goes more " +
                 "than 8 deg from the start, you touch the wheel, leave P, or bus errors. The cluster's parking display may " +
-                "flash. Screenshot when it shows a result. A car restart clears anything odd.")]
+                "flash and a turn signal may blink (the real unit asks for one too). Try 2: copies the real unit's timing. " +
+                "Screenshot when it shows a result. A car restart clears anything odd.")]
     st = self.probe_status
     if st is None:
       lines.append(tr("Turn the car on and wait for onroad.") if ui_state.is_offroad() else tr("Waiting for car..."))
