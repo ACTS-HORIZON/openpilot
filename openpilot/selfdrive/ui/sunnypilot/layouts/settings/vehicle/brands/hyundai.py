@@ -101,7 +101,8 @@ class HyundaiSettings(BrandSettings):
                 "straight on bus 0 and bus 2 (around the gateway), reads its part numbers, versions and stored faults, " +
                 "tries every form of 28 in the extended session, and sweeps the factory sessions (10 04, 10 40-7E, never " +
                 "10 02), trying 28 in each one that exists, pings 0x730 (read only), then checks whether the gateway passes 28 " +
-                "at all with a harmless 28 00 01 to the front radar. Ends with 10 01 to everything it touched. About 30 s; " +
+                "at all with a harmless 28 00 01 to the rear corner radar, via the OBD port and on bus 0 (a blind-spot warning may show " +
+                "until the car restarts). Ends with 10 01 to everything it touched. About 30 s; " +
                 "an openpilot alert may show while it runs. Run Hunt once as is, then hold the parking sensor button " +
                 "until Parking Collision-avoidance Assist turns off and run it again. " +
                 "Screenshot when it says Done (scroll for the full list).")]

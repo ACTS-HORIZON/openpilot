@@ -15,9 +15,10 @@ not met. This hunts for that condition, reading and logging every reply:
      session the unit accepts: 22 F186, 28 03 01, 28 01 01, then back to 10 01.
   E. read-only ping of 0x730 (3E 00, 22 F187) through the OBD port. Collin's LFA-steering GV60 should have no ADAS
      unit there (StarPilot Dom's GV60 code is for HDA2 cars); nothing is turned off.
-  F. gateway control: 10 03, 28 00 01 (the no-op "normal communication" form), 10 01 to the front radar 0x7D0
-     through the same OBD path. Radar takes it: the gateway passes 28 and the F3 is the parking unit's own. Radar
-     also F3: the gateway blocks 28 from the OBD port.
+  F. gateway control: 10 03, 28 00 01 (the no-op "normal communication" form), 10 01 to the rear corner radar
+     0x7B7, which sits on E-CAN and answers on bus 0. Once through the OBD port (via the gateway), once straight on
+     bus 0. Both take it: the gateway passes 28 and the F3 is the parking unit's own. OBD refused but bus 0 fine:
+     the gateway blocks 28 coming from the OBD port.
   Any 28 that comes back positive: count 0x165 for 1 s, then 28 00 01.
   End: 10 01 to every unit touched, release the ELM327 mode.
 
@@ -36,7 +37,7 @@ GearShifter = structs.CarState.GearShifter
 
 PARK_ADDR = 0x7B1
 ADAS_ADDR = 0x730
-RADAR_ADDR = 0x7D0
+CORNER_ADDR = 0x7B7  # rear corner radar, on E-CAN (bus 0)
 SPAS1_ADDR = 0x165
 OBD_BUS = 1
 
@@ -333,18 +334,24 @@ class ConditionHunt:
     self._line(f"E. 0x730 ping (read only): 3E 00 {self._desc(tp)}; F187 {part}")
 
     # F. gateway control: does service 28 get through the OBD port at all? 28 00 01 is the "normal
-    # communication" form, a no-op, sent to the front radar the same way we reach the parking unit.
-    ext = self._ask(RADAR_ADDR, OBD_BUS, b"\x02\x10\x03")
-    line = f"F. gateway control, radar 0x7D0 via OBD: 10 03 {self._desc(ext)}"
-    if ext is not None and ext[0] == 0x50:
-      body = self._ask(RADAR_ADDR, OBD_BUS, b"\x03\x28\x00\x01", wait=0.4)
-      line += f"; 28 00 01 {self._desc(body)}"
-      if body is not None and body[0] == 0x68:
-        self.notes.append("gateway passes service 28 from the OBD port (radar took 28 00 01), so the F3 comes from the parking unit itself")
-      elif body is not None and body[0] == 0x7F and len(body) >= 3 and body[2] == 0xF3:
-        self.notes.append("radar also answers 28 with F3 through the OBD port: the gateway likely blocks service 28 from OBD")
-    self._ask(RADAR_ADDR, OBD_BUS, b"\x02\x10\x01")
-    self._line(line)
+    # communication" form, a no-op, sent to the rear corner radar (E-CAN) via the OBD port and straight on bus 0.
+    took = {}
+    for bus, where in ((OBD_BUS, "via OBD port"), (self.ecan, "on bus 0")):
+      ext = self._ask(CORNER_ADDR, bus, b"\x02\x10\x03")
+      line = f"F. gateway control, corner radar 0x7B7 {where}: 10 03 {self._desc(ext)}"
+      if ext is not None and ext[0] == 0x50:
+        body = self._ask(CORNER_ADDR, bus, b"\x03\x28\x00\x01", wait=0.4)
+        line += f"; 28 00 01 {self._desc(body)}"
+        if body is not None:
+          took[bus] = body[0] == 0x68
+      self._ask(CORNER_ADDR, bus, b"\x02\x10\x01")
+      self._line(line)
+    if took.get(OBD_BUS):
+      self.notes.append("the gateway passes service 28 from the OBD port (corner radar took 28 00 01), so the F3 comes from the parking unit itself")
+    elif took.get(OBD_BUS) is False and took.get(self.ecan):
+      self.notes.append("corner radar refused 28 via the OBD port but took it on bus 0: the gateway blocks service 28 coming from the OBD port")
+    elif took.get(OBD_BUS) is False:
+      self.notes.append("corner radar refused 28 00 01 both ways, so the gateway test can't tell")
 
   def _verdict(self) -> str:
     notes = "".join(f" Note: {n}." for n in self.notes)
