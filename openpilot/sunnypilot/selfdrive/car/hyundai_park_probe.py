@@ -79,6 +79,7 @@ UDS_EXT_SESSION = b"\x02\x10\x03"
 UDS_DEFAULT_SESSION = b"\x02\x10\x01"
 UDS_COMM_DISABLE = b"\x03\x28\x83\x01"       # disable rx + tx, normal messages, suppress the reply
 UDS_TESTER_PRESENT = b"\x02\x3e\x80"         # suppress the reply
+UDS_ECU_RESET = b"\x02\x11\x01"              # hard reset: the unit reboots and stops sending while it does
 
 MAX_DRIVER_TORQUE = 120   # abort above this (panda blocks a request above 150)
 MAX_START_ANGLE = 5.0     # deg from center to allow a start
@@ -137,6 +138,28 @@ ANGLE_ACTIVE_WAIT_S = 0.5   # EPS must show 5 this soon after our first state-5 
 BRAKE_WATCH = {0x0F5: 24, 0x175: 17}
 ANGLE_MAX_MOVE = 8.0        # wheel this far from the start angle -> stop (we ask for 5 at most)
 
+# Try 4, Reset Test. Try 3's logs (route 0000024a): every receiver takes every 0x165, ours and the parking unit's, in bus
+# order (0x0F5 b24 flipped 05 / 03 on every frame, the EPS 0x44 / 0x43 every 20-40 ms). The unit's own frames are what
+# keep the EPS out of 5. 28 is blocked from the OBD port (F3), so this test resets the unit (10 03, then 11 01) and runs a
+# compressed angle test in the gap while it reboots, the car's timing: ready, handshake 60 ms, active, +5, back, -5, back.
+RESET_GAP_S = 0.035         # no car 0x165 this long after 11 01 = the unit is rebooting (it sends every 20 ms)
+RESET_WAIT_S = 2.0          # no gap this long after 11 01 -> the reset didn't take
+RESET_HANDSHAKE_S = (0.2, 0.26)
+RESET_SCHEDULE = [
+  (0.0, 0.2, "ready", 3, 0., 0.),
+  (0.2, 0.26, "handshake", 4, 0., 0.),
+  (0.26, 0.6, "active hold", 5, 0., 0.),
+  (0.6, 1.0, "active +5", 5, 0., STEP_DEG),
+  (1.0, 1.5, "active hold +5", 5, STEP_DEG, STEP_DEG),
+  (1.5, 1.9, "active back", 5, STEP_DEG, 0.),
+  (1.9, 2.3, "active -5", 5, 0., -STEP_DEG),
+  (2.3, 2.8, "active hold -5", 5, -STEP_DEG, -STEP_DEG),
+  (2.8, 3.2, "active back", 5, -STEP_DEG, 0.),
+  (3.2, 3.4, "active hold", 5, 0., 0.),
+  (3.4, 3.7, "ready", 3, 0., 0.),
+  (3.7, 3.9, "idle", 3, 0., 0.),
+]
+
 # Frame bodies copied from route 00000238--b9a422cad3 (bytes 0-1 checksum, byte 2 counter are filled in).
 # SPAS1: b3 0x48 idle / 0x4B parking system on, b11 bits 2-4 state, b12-13 angle (0.1 deg, signed, + = left), b14 0x02
 # SPAS2: b15 low nibble mirrors the state, b16 gear (bits 0-3) / turn signal (bits 5-7) request. The reach test
@@ -182,6 +205,14 @@ def schedule_at(t: float) -> tuple[str, int, float]:
 def angle_at(t: float) -> tuple[str, int, float]:
   """(step, spas1 state, angle offset) at t seconds into the angle test."""
   for t0, t1, step, state, o0, o1 in ANGLE_SCHEDULE:
+    if t0 <= t < t1:
+      return step, state, o0 + (o1 - o0) * (t - t0) / (t1 - t0)
+  return "end", 3, 0.
+
+
+def reset_at(t: float) -> tuple[str, int, float]:
+  """(step, spas1 state, angle offset) at t seconds into the reset test's sending (from the unit going quiet)."""
+  for t0, t1, step, state, o0, o1 in RESET_SCHEDULE:
     if t0 <= t < t1:
       return step, state, o0 + (o1 - o0) * (t - t0) / (t1 - t0)
   return "end", 3, 0.
@@ -304,8 +335,12 @@ class ParkProbe:
     self._hs_prev: int | None = None
     self.brake_seen: dict[int, int] = {}
     self.brake_changes: list[str] = []
-    self.slots = {"hs_ours": 0, "hs_car": 0, "act_ours": 0, "act_car": 0}
-    self.slot_last: int | None = None
+    self.f5 = {"n": 0, "on": 0}     # 0x0F5 frames while we ask for 4 / 5, and how many had b24 = 0x05
+    self.reset_reply = ""            # reset test: the unit's answer to 11 01
+    self.reset_sent_ns = 0
+    self.quiet_t: float | None = None   # s from 11 01 to the unit going quiet
+    self.back_t: float | None = None    # s into sending when the unit's frames came back
+    self.back_frame = ""
     self.mdps_max = 0
     self.handshake_ns = 0
     self.t5: float | None = None   # seconds from handshake until the EPS showed 5
@@ -324,8 +359,14 @@ class ParkProbe:
     reply_addr = self.diag_addr + 8
     for _, frames in can_list:
       for addr, dat, src in frames:
-        if addr == SPAS1_ADDR and src in (self.bus, self.bus + 128) and len(dat) > 2:
-          self._slot(src == self.bus, dat[2])
+        if addr == 0x0F5 and src == self.bus and len(dat) > 24 and self.phase == "sending" and self.last.get("state", 3) >= 4:
+          self.f5["n"] += 1
+          self.f5["on"] += dat[24] == 0x05
+        if addr == SPAS1_ADDR and src == self.bus and self.mode == "reset" and self.phase in ("sending", "winding_down") \
+           and self.back_t is None and len(dat) > 11:
+          self.back_t = round(self._t_send(), 2)
+          self.back_frame = f"b3 {dat[3]:#04x} state {(dat[11] >> 2) & 7}"
+          self.changed = True
         if addr in BRAKE_WATCH and src == self.bus and len(dat) > BRAKE_WATCH[addr]:
           v = dat[BRAKE_WATCH[addr]]
           old = self.brake_seen.get(addr)
@@ -341,7 +382,7 @@ class ParkProbe:
             if addr == SPAS1_ADDR and len(dat) > 11:
               key = (dat[3], dat[11])
               if key != self.real_165:
-                if self.real_165 is not None and self.mode in ("reach", "angle") and self.phase in ("check", "sending", "winding_down") \
+                if self.real_165 is not None and self.mode in ("reach", "angle", "reset") and self.phase in ("check", "sending", "winding_down") \
                    and len(self.real_165_changes) < 8:
                   self.real_165_changes.append(f"b3 {self.real_165[0]:#04x}->{key[0]:#04x} b11 {self.real_165[1]:#04x}->{key[1]:#04x}" +
                                                f" @ {self._t_send():.2f}s")
@@ -369,6 +410,13 @@ class ParkProbe:
           self.bus1_since_ready += 1
         if addr == reply_addr and src in (0, 1) and len(self.replies) < 6:
           self.replies.append(f"bus {src}: {bytes(dat).hex()}")
+        if addr == reply_addr and src in (0, 1) and len(dat) >= 3 and self.mode == "reset" and self.reset_sent_ns and \
+           not self.reset_reply:
+          if dat[1] == 0x51 and dat[2] == 0x01:
+            self.reset_reply = "accepted (51 01)"
+          elif dat[1] == 0x7F and dat[2] == 0x11 and len(dat) >= 4 and dat[3] != 0x78:
+            self.reset_reply = f"refused (7F 11 {dat[3]:02X})"
+          self.changed = True
         if addr == reply_addr and src in (0, 1) and len(dat) >= 4:
           if self.phase == "diag" and self.bus_idx < len(self.diag_paths) and src == self.diag_paths[self.bus_idx][0]:
             if dat[1] == 0x50 and dat[2] == 0x03:
@@ -378,22 +426,11 @@ class ParkProbe:
         elif addr == self.diag_addr and src in (128, 129):
           self.tx_echoed["uds"] += 1
 
-  def _slot(self, car: bool, cnt: int) -> None:
-    """0x165 slot race, in bus order (our frames come back as panda echoes). A receiver that takes only counter = last + 1
-    gets ours when ours comes first and drops the car's repeat; a car frame with counter = last + 1 means the car's frame
-    (parking system off, state 3) won that slot. Counted while we ask for 4 (hs) or 5 (act)."""
-    last, self.slot_last = self.slot_last, cnt
-    st = self.last.get("state", 3) if self.phase == "sending" and self.mode == "angle" else 3
-    if last is None or st < 4 or cnt != (last + 1) % 256:
-      return
-    key = ("hs_" if st == 4 else "act_") + ("car" if car else "ours")
-    self.slots[key] += 1
-
   def update_bus0(self, tec: int, bus_off_cnt: int) -> None:
     """Bus 0 health from pandaStates (card), for the reach test's error stop."""
     self.bus0_tec = tec
     self.bus0_busoff = bus_off_cnt
-    if self.phase in ("check", "sending", "winding_down") and self.mode in ("reach", "angle"):
+    if self.phase in ("check", "sending", "winding_down") and self.mode in ("reach", "angle", "reset"):
       self.bus0_tec_max = max(self.bus0_tec_max, tec)
 
   def update_state(self, CS) -> None:
@@ -420,9 +457,9 @@ class ParkProbe:
       if self.phase in ("diag", "check", "sending", "holding"):
         self._abort("stopped by you", now_nanos)
       return True
-    if cmd not in ("check", "start", "reach", "angle") or self.phase in ("diag", "check", "sending", "winding_down"):
+    if cmd not in ("check", "start", "reach", "angle", "reset") or self.phase in ("diag", "check", "sending", "winding_down"):
       return False
-    if cmd in ("reach", "angle"):
+    if cmd in ("reach", "angle", "reset"):
       return self._start_reach(now_nanos, cmd)
     from_hold = self.phase == "holding"
 
@@ -472,7 +509,7 @@ class ParkProbe:
     return True
 
   def _start_reach(self, now_nanos: int, mode: str = "reach") -> bool:
-    name = "Reach Test" if mode == "reach" else "Angle Test"
+    name = {"reach": "Reach Test", "angle": "Angle Test", "reset": "Reset Test"}[mode]
     if self.phase == "holding":
       self.reason = f"{name} not started: the parking unit is held quiet, press Stop first (still holding)"
       self.changed = True
@@ -489,7 +526,9 @@ class ParkProbe:
       self.changed = True
       return False
     self.mode, self.reason, self.reach_verdict = mode, "", ""
-    self.from_hold, self.silenced, self.diag_log, self.replies = False, False, [f"{name}: no UDS, parking unit keeps sending"], []
+    self.from_hold, self.silenced, self.replies = False, False, []
+    self.diag_log = [f"{name}: 10 03 + 11 01 to the parking unit (OBD port)"] if mode == "reset" else \
+                    [f"{name}: no UDS, parking unit keeps sending"]
     self.angle_max, self.angle_min = 0., 0.
     self.car_frames_check, self.car_frames_before = None, sum(self._car_1s)
     self.tx_echoed = {SPAS1_ADDR: 0, SPAS2_ADDR: 0, "uds": 0}
@@ -497,11 +536,19 @@ class ParkProbe:
     self.max_angle_move, self.last = 0., {}
     self.real_165_changes, self.reach_sent = [], {"lead": 0, "own": 0}
     self.t4, self.hs_loops, self.hs_loops4, self.hs_drops, self._hs_prev = None, 0, 0, 0, None
-    self.brake_changes, self.slots, self.slot_last = [], {"hs_ours": 0, "hs_car": 0, "act_ours": 0, "act_car": 0}, None
+    self.brake_changes, self.f5 = [], {"n": 0, "on": 0}
+    self.reset_reply, self.reset_sent_ns, self.quiet_t, self.back_t, self.back_frame = "", 0, None, None, ""
     self.bus0_tec_max, self.bus0_busoff_start = self.bus0_tec, self.bus0_busoff
     self.a0 = self.cs_angle
     self.reach_b5 = self.mdps_raw
     self.send_start_ns = 0
+    if mode == "reset":
+      self.diag_addr, self.diag_paths, self.bus_idx, self.tries, self.reply = DEFAULT_DIAG_ADDR, [(1, True)], 0, 0, None
+      self.diag_bus, self.diag_obd = None, False
+      self.obd_since_ns, self.obd_confirmed_ns, self.obd_release_ns, self.obd_ready_ns = 0, 0, 0, 0
+      self.next_tx_ns = now_nanos
+      self._set_phase("diag", now_nanos)
+      return True
     self._set_phase("check", now_nanos)
     return True
 
@@ -644,6 +691,13 @@ class ParkProbe:
         return self._update_diag(now_nanos)
       if ready is None:
         return []
+    if self.reply == "ok" and self.mode == "reset":
+      self.diag_bus, self.diag_obd = bus, obd
+      self.diag_log.append(f"{self.diag_addr:#x} on {path_name((bus, obd))} answered 10 03, sent 11 01")
+      self.reset_sent_ns = now_nanos
+      self.obd_release_ns = now_nanos + int(OBD_RELEASE_S * 1e9)
+      self._set_phase("check", now_nanos)
+      return [uds_frame(self.diag_addr, bus, UDS_ECU_RESET)]
     if self.reply == "ok":
       self.diag_bus, self.diag_obd = bus, obd
       self.silenced = True
@@ -688,6 +742,8 @@ class ParkProbe:
 
   def _update_check(self, now_nanos: int) -> list[CanData]:
     t = (now_nanos - self.phase_start_ns) / 1e9
+    if self.mode == "reset":
+      return self._update_reset_wait(now_nanos, t)
     if self.mode in ("reach", "angle"):
       if self.mdps_raw != self.reach_b5:
         self.end_phase = "aborted"
@@ -729,11 +785,38 @@ class ParkProbe:
     self._set_phase("sending", now_nanos)
     return self._update_sending(now_nanos)
 
+  def _update_reset_wait(self, now_nanos: int, t: float) -> list[CanData]:
+    """After 11 01: wait for the unit's 0x165 to stop, then start sending at once."""
+    if self.reset_reply.startswith("refused"):
+      self.end_phase = "aborted"
+      self.reach_verdict = f"RESET REFUSED: the parking unit answered 11 01 with {self.reset_reply[9:-1]}, nothing sent."
+      self.reason = "reset refused"
+      self._set_phase("aborted", now_nanos)
+      return []
+    gap = (now_nanos - self.real_last_ns[SPAS1_ADDR]) / 1e9
+    if gap >= RESET_GAP_S and self.real_last_ns[SPAS1_ADDR] >= self.reset_sent_ns - int(0.05e9):
+      self.quiet_t = round((now_nanos - self.reset_sent_ns) / 1e9 - gap, 2)
+      self.diag_log.append(f"unit went quiet {self.quiet_t:.2f} s after 11 01")
+      self.send_start_ns = now_nanos
+      self.send_frame0 = self.frame
+      self.real_new = {SPAS1_ADDR: False, SPAS2_ADDR: False}
+      self.own_next_ns = {SPAS1_ADDR: now_nanos, SPAS2_ADDR: now_nanos}
+      self._set_phase("sending", now_nanos)
+      return self._update_sending(now_nanos)
+    if t > RESET_WAIT_S:
+      self.end_phase = "aborted"
+      reply = self.reset_reply or "no answer"
+      self.reach_verdict = (f"NO RESET: the parking unit kept sending for {RESET_WAIT_S:.0f} s after 11 01 (its answer: {reply}). " +
+                            "Nothing sent.")
+      self.reason = "unit did not reset"
+      self._set_phase("aborted", now_nanos)
+    return []
+
   def _update_sending(self, now_nanos: int) -> list[CanData]:
     t = (now_nanos - self.send_start_ns) / 1e9
     if self.mode == "reach":
       return self._update_reach(now_nanos, t)
-    if self.mode == "angle":
+    if self.mode in ("angle", "reset"):
       return self._update_angle(now_nanos, t)
     if self.car_frames >= CAR_FRAMES_ABORT:
       self._abort(f"parking unit started sending again ({self.car_frames} frames)", now_nanos)
@@ -803,7 +886,11 @@ class ParkProbe:
     self._abort(verdict.split(":", maxsplit=1)[0].lower(), now_nanos)
     return self._update_wind_down(now_nanos)
 
+  def _sched(self, t: float) -> tuple[str, int, float]:
+    return reset_at(t) if self.mode == "reset" else angle_at(t)
+
   def _update_angle(self, now_nanos: int, t: float) -> list[CanData]:
+    hs_end, end_s = (RESET_HANDSHAKE_S[1], RESET_SCHEDULE[-1][1]) if self.mode == "reset" else (ANGLE_HANDSHAKE_S[1], ANGLE_END_S)
     problem = self._reach_problem()
     if problem and problem != "eps":
       self._abort(problem, now_nanos)
@@ -814,27 +901,28 @@ class ParkProbe:
       ths = (now_nanos - self.handshake_ns) / 1e9
       if st == 7:
         return self._angle_stop(f"EPS ABORTED: parking mode went to {raw} (7 = aborted) at {t:.2f} s ({step}).", now_nanos)
-      if self.t5 is not None and st != 5 and angle_at(t)[1] == 5:
+      if self.t5 is not None and st != 5 and self._sched(t)[1] == 5:
         return self._angle_stop(f"DROPPED: EPS went active (5) {self.t5:.2f} s after our handshake, then to {raw} at {t:.2f} s " +
                                 f"({step}). Wheel moved +{self.angle_max:.1f} / {self.angle_min:.1f} deg before that. " +
                                 self._diag_summary(), now_nanos)
-      if angle_at(t)[1] == 4:
+      if self._sched(t)[1] == 4:
         self.hs_loops += 1
         self.hs_loops4 += st == 4
         self.hs_drops += self._hs_prev == 4 and st != 4
         self._hs_prev = st
-      if self.t5 is None and t > ANGLE_HANDSHAKE_S[1] + ANGLE_ACTIVE_WAIT_S:
+      if self.t5 is None and t > hs_end + ANGLE_ACTIVE_WAIT_S:
         return self._angle_stop(f"NOT ACTIVE: EPS parking mode is {raw}, never reached 5 within {ANGLE_ACTIVE_WAIT_S} s of our " +
                                 f"first state-5 frame (handshake started {ths:.2f} s ago). {self._diag_summary()}", now_nanos)
     if abs(self.cs_angle - self.a0) > ANGLE_MAX_MOVE:
       return self._angle_stop(f"STOPPED: wheel at {self.cs_angle:.1f} deg, more than {ANGLE_MAX_MOVE:.0f} deg from the start " +
                               f"({self.a0:.1f}), at {t:.2f} s ({step}).", now_nanos)
-    if t >= ANGLE_END_S:
+    if t >= end_s:
       self.end_phase = "done"
       self._set_phase("done", now_nanos)
       self._angle_finish()
+      self._reset_note()
       return []
-    step, state, offset = angle_at(t)
+    step, state, offset = self._sched(t)
     if state == 4 and not self.handshake_ns:
       self.handshake_ns, self._hs_prev = now_nanos, self.mdps_state
     if state >= 4:
@@ -852,18 +940,30 @@ class ParkProbe:
     return self._spas(step, state, angle, lead=True, s2_step=s2_step, blinker=True)
 
   def _diag_summary(self) -> str:
-    sl = self.slots
+    hs_len = "60 ms" if self.mode == "reset" else "1 s"
     if self.t4 is None:
-      hs = "Handshake: the EPS never showed 4 during our 1 s of 4."
+      hs = f"Handshake: the EPS never showed 4 during our {hs_len} of 4."
     else:
       pct = round(100 * self.hs_loops4 / self.hs_loops) if self.hs_loops else 0
-      hs = (f"Handshake: EPS showed 4 {self.t4:.2f} s in, was at 4 for {pct}% of our 1 s of 4 and fell back from 4 " +
+      hs = (f"Handshake: EPS showed 4 {self.t4:.2f} s in, was at 4 for {pct}% of our {hs_len} of 4 and fell back from 4 " +
             f"{self.hs_drops} time(s).")
-    race = (f"0x165 slots the car's own 'off' frames won: handshake {sl['hs_car']} of {sl['hs_car'] + sl['hs_ours']}, " +
-            f"active {sl['act_car']} of {sl['act_car'] + sl['act_ours']}.")
+    f5 = f"0x0F5 b24 at 05 in {self.f5['on']} of {self.f5['n']} frames while we asked 4/5."
+    race = f5
     brake = ("Brake side: " + "; ".join(self.brake_changes) + ".") if self.brake_changes else \
             "Brake side (0x0F5 b24, 0x175 b17): no change (in the car's own runs both go 03 -> 05 with the EPS's 4)."
     return f"{hs} {race} {brake}"
+
+  def _reset_note(self) -> None:
+    """Reset test: add what the unit did to the verdict once sending has fully ended (it may come back in the wind down)."""
+    if self.mode == "reset" and self.reach_verdict and "Reset: 11 01" not in self.reach_verdict:
+      self.reach_verdict = f"{self.reach_verdict} {self._reset_summary()}"
+
+  def _reset_summary(self) -> str:
+    reply = self.reset_reply or "no answer"
+    quiet = f"quiet {self.quiet_t:.2f} s after it" if self.quiet_t is not None else "never went quiet"
+    back = f"its frames came back {self.back_t:.2f} s into our sending ({self.back_frame})" if self.back_t is not None else \
+           "its frames never came back while we sent"
+    return f"Reset: 11 01 {reply}, unit {quiet}, {back}."
 
   def _angle_finish(self) -> None:
     if self.reach_verdict:
@@ -892,12 +992,13 @@ class ParkProbe:
       self._set_phase(self.end_phase, now_nanos)
       if self.mode == "reach" and self.end_phase == "done":
         self._reach_finish()
-      if self.mode == "angle" and self.end_phase == "done":
+      if self.mode in ("angle", "reset") and self.end_phase == "done":
         self._angle_finish()
+      self._reset_note()
       return []
     step = "ready" if t < WIND_DOWN_READY_S else "idle"
     self.last = {**self.last, "step": f"wind down: {step}", "state": 3, "req": 0.}
-    if self.mode in ("reach", "angle"):
+    if self.mode in ("reach", "angle", "reset"):
       return self._spas(step, 3, 0., lead=True)
     if (self.frame - self.send_frame0) % 2:
       return []
@@ -993,5 +1094,10 @@ class ParkProbe:
       "hs_at4_pct": round(100 * self.hs_loops4 / self.hs_loops) if self.hs_loops else None,
       "hs_drops": self.hs_drops,
       "brake_changes": self.brake_changes,
-      "slots": self.slots,
+      "f5_on": self.f5["on"],
+      "f5_n": self.f5["n"],
+      "reset_reply": self.reset_reply,
+      "quiet_t": self.quiet_t,
+      "back_t": self.back_t,
+      "back_frame": self.back_frame,
     }

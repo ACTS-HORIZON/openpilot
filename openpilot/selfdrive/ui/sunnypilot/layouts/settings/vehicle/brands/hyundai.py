@@ -95,7 +95,13 @@ class HyundaiSettings(BrandSettings):
     self.angle_status_item.set_right_value(self._angle_right_value)
     self.angle_button = simple_button_item_sp(lambda: tr("Angle Test"), callback=lambda: self._probe_command("angle"), button_width=500)
 
-    self.items = [self.longitudinal_tuning_item, self.angle_status_item, self.angle_button, self.reach_status_item, self.reach_button,
+    # horizonpilot TEST: Reset Test (try 4): 10 03 + 11 01 to the parking unit, compressed angle test while it reboots
+    self.reset_status_item = ListItemSP(title=lambda: tr("Reset Test (parked, unit rebooted)"), description=self._reset_description)
+    self.reset_status_item.set_right_value(lambda: self._angle_right_value("reset"))
+    self.reset_button = simple_button_item_sp(lambda: tr("Reset Test"), callback=lambda: self._probe_command("reset"), button_width=500)
+
+    self.items = [self.longitudinal_tuning_item, self.reset_status_item, self.reset_button,
+                  self.angle_status_item, self.angle_button, self.reach_status_item, self.reach_button,
                   self.hunt_status_item, self.hunt_button, self.ign_status_item, self.ign_buttons,
                   self.probe_status_item, self.probe_buttons, self.probe_stop,
                   self.startup_status_item, self.startup_button,
@@ -141,16 +147,50 @@ class HyundaiSettings(BrandSettings):
     return {"check": tr("Watching"), "sending": tr("Sending"), "winding_down": tr("Ending"),
             "aborted": tr("Stopped"), "refused": tr("Not started")}.get(phase, "")
 
-  def _angle_right_value(self) -> str:
+  def _angle_right_value(self, mode: str = "angle") -> str:
     st = self.probe_status
-    if st is None or st.get("mode") != "angle":
+    if st is None or st.get("mode") != mode:
       return ""
     verdict = (st.get("verdict") or "").split(":", maxsplit=1)[0]
     if verdict:
       return {"STEERED": tr("Steered"), "PARTLY": tr("Partly"), "HELD, NO MOVE": tr("No move"), "DROPPED": tr("Dropped"),
-              "NOT ACTIVE": tr("Not active"), "EPS ABORTED": tr("EPS aborted")}.get(verdict, tr("Stopped"))
-    return {"check": tr("Watching"), "sending": tr("Sending"), "winding_down": tr("Ending"),
+              "NOT ACTIVE": tr("Not active"), "EPS ABORTED": tr("EPS aborted"), "NO RESET": tr("No reset"),
+              "RESET REFUSED": tr("Refused")}.get(verdict, tr("Stopped"))
+    return {"diag": tr("Resetting"), "check": tr("Watching"), "sending": tr("Sending"), "winding_down": tr("Ending"),
             "aborted": tr("Stopped"), "refused": tr("Not started")}.get(st.get("phase"), "")
+
+  def _reset_description(self) -> str:
+    lines = [tr("Car in P, foot on the brake, hands OFF, wheel within 5 deg of center. Try 4. Resets the parking unit " +
+                "(10 03 then 11 01 through the OBD port) so its own frames stop, and the moment they stop sends our parking " +
+                "frames on bus 0 for about 4 s: ready, handshake, active, +5 deg, back, -5 deg, back. THE WHEEL WILL TURN by " +
+                "itself, up to 5 deg each way: keep hands and knees clear. Stops if the EPS doesn't go active or drops out, " +
+                "the wheel goes more than 8 deg from the start, you touch the wheel, leave P, or bus errors. The parking " +
+                "sensors and cluster parking display may drop out or show a warning while the unit reboots; a car " +
+                "restart clears it. Screenshot when it shows a result.")]
+    st = self.probe_status
+    if st is None:
+      lines.append(tr("Turn the car on and wait for onroad.") if ui_state.is_offroad() else tr("Waiting for car..."))
+      return "\n".join(lines)
+    if st.get("mode") != "reset":
+      lines.append(tr("EPS parking mode now: {}   parking frames from the car, last 1 s: {}").format(
+        st.get("eps_b5") or "--", st.get("car_frames_1s")))
+      return "\n".join(lines)
+    lines += self._spas_lines(st)
+    lines.append(tr("Reset: 11 01 {}   unit quiet {} s after it   its frames back at {} s ({})").format(
+      st.get("reset_reply") or tr("no answer"), st.get("quiet_t"), st.get("back_t"), st.get("back_frame") or "--"))
+    lines += self._eps_lines(st)
+    lines += [tr("Diag: {}").format(d) for d in st.get("diag_log") or []]
+    return "\n".join(lines)
+
+  def _eps_lines(self, st: dict) -> list[str]:
+    return [
+      tr("EPS first 4 at {} s, first 5 at {} s; at 4 for {}% of the handshake, fell back {} time(s)").format(
+        st.get("eps_t4"), st.get("eps_t5"), st.get("hs_at4_pct"), st.get("hs_drops")),
+      tr("0x0F5 b24 at 05 in {} of {} frames while we asked 4/5").format(st.get("f5_on"), st.get("f5_n")),
+      tr("Brake side: {}").format("; ".join(st.get("brake_changes") or []) or tr("no change")),
+      tr("Wheel vs start while asking: furthest left +{}  furthest right {} deg (asked +5 / -5)").format(
+        st.get("angle_max"), st.get("angle_min")),
+    ]
 
   def _angle_description(self) -> str:
     lines = [tr("Car in P, foot on the brake, hands OFF, wheel within 5 deg of center. Leaves the parking unit running " +
@@ -170,15 +210,7 @@ class HyundaiSettings(BrandSettings):
         st.get("eps_b5") or "--", st.get("car_frames_1s")))
       return "\n".join(lines)
     lines += self._spas_lines(st)
-    sl = st.get("slots") or {}
-    lines.append(tr("EPS first 4 at {} s, first 5 at {} s; at 4 for {}% of the handshake, fell back {} time(s)").format(
-      st.get("eps_t4"), st.get("eps_t5"), st.get("hs_at4_pct"), st.get("hs_drops")))
-    lines.append(tr("0x165 slots won by the car's 'off' frames: handshake {} of {}, active {} of {}").format(
-      sl.get("hs_car"), (sl.get("hs_car") or 0) + (sl.get("hs_ours") or 0), sl.get("act_car"),
-      (sl.get("act_car") or 0) + (sl.get("act_ours") or 0)))
-    lines.append(tr("Brake side: {}").format("; ".join(st.get("brake_changes") or []) or tr("no change")))
-    lines.append(tr("Wheel vs start while asking: furthest left +{}  furthest right {} deg (asked +5 / -5)").format(
-      st.get("angle_max"), st.get("angle_min")))
+    lines += self._eps_lines(st)
     return "\n".join(lines)
 
   def _spas_lines(self, st: dict) -> list[str]:
