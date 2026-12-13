@@ -113,22 +113,28 @@ REACH_SCHEDULE = [
 REACH_END_S = REACH_SCHEDULE[-1][1]
 
 # Angle test (unit left running): (t_start, t_end, step, spas1 state, angle offset from, to)
+# Try 3: the handshake is held 1 s (the car holds it 60 ms) to see whether the EPS stays at 4 while the parking unit's own
+# "system off" frames are still on the bus. Then active, as before.
+ANGLE_HANDSHAKE_S = (1.0, 2.0)
 ANGLE_SCHEDULE = [
   (0.0, 1.0, "ready", 3, 0., 0.),
-  (1.0, 1.06, "handshake", 4, 0., 0.),
-  (1.06, 2.5, "active hold", 5, 0., 0.),
-  (2.5, 3.5, "active +5", 5, 0., STEP_DEG),
-  (3.5, 4.5, "active hold +5", 5, STEP_DEG, STEP_DEG),
-  (4.5, 5.5, "active back", 5, STEP_DEG, 0.),
-  (5.5, 6.5, "active -5", 5, 0., -STEP_DEG),
-  (6.5, 7.5, "active hold -5", 5, -STEP_DEG, -STEP_DEG),
-  (7.5, 8.5, "active back", 5, -STEP_DEG, 0.),
-  (8.5, 9.0, "active hold", 5, 0., 0.),
-  (9.0, 9.5, "ready", 3, 0., 0.),
-  (9.5, 9.7, "idle", 3, 0., 0.),
+  (1.0, 2.0, "handshake", 4, 0., 0.),
+  (2.0, 3.0, "active hold", 5, 0., 0.),
+  (3.0, 4.0, "active +5", 5, 0., STEP_DEG),
+  (4.0, 5.0, "active hold +5", 5, STEP_DEG, STEP_DEG),
+  (5.0, 6.0, "active back", 5, STEP_DEG, 0.),
+  (6.0, 7.0, "active -5", 5, 0., -STEP_DEG),
+  (7.0, 8.0, "active hold -5", 5, -STEP_DEG, -STEP_DEG),
+  (8.0, 9.0, "active back", 5, -STEP_DEG, 0.),
+  (9.0, 9.5, "active hold", 5, 0., 0.),
+  (9.5, 10.0, "ready", 3, 0., 0.),
+  (10.0, 10.2, "idle", 3, 0., 0.),
 ]
 ANGLE_END_S = ANGLE_SCHEDULE[-1][1]
-ANGLE_ACTIVE_WAIT_S = 0.5   # EPS must show 5 this soon after our first state-4 frame
+ANGLE_ACTIVE_WAIT_S = 0.5   # EPS must show 5 this soon after our first state-5 frame
+# Other units that react when the real parking unit steers (route 238, all 3 runs): 0x0F5 b24 03 -> 05 10-20 ms after the
+# unit's state 4, before the EPS; TCS 0x175 b17 03 -> 05 with the EPS's 4 (the brake side joining parking control).
+BRAKE_WATCH = {0x0F5: 24, 0x175: 17}
 ANGLE_MAX_MOVE = 8.0        # wheel this far from the start angle -> stop (we ask for 5 at most)
 
 # Frame bodies copied from route 00000238--b9a422cad3 (bytes 0-1 checksum, byte 2 counter are filled in).
@@ -293,6 +299,13 @@ class ParkProbe:
     self.bus0_busoff: int | None = None
     self.bus0_busoff_start: int | None = None
     self.mdps_changes: list[str] = []
+    self.t4: float | None = None
+    self.hs_loops = self.hs_loops4 = self.hs_drops = 0
+    self._hs_prev: int | None = None
+    self.brake_seen: dict[int, int] = {}
+    self.brake_changes: list[str] = []
+    self.slots = {"hs_ours": 0, "hs_car": 0, "act_ours": 0, "act_car": 0}
+    self.slot_last: int | None = None
     self.mdps_max = 0
     self.handshake_ns = 0
     self.t5: float | None = None   # seconds from handshake until the EPS showed 5
@@ -311,6 +324,14 @@ class ParkProbe:
     reply_addr = self.diag_addr + 8
     for _, frames in can_list:
       for addr, dat, src in frames:
+        if addr == SPAS1_ADDR and src in (self.bus, self.bus + 128) and len(dat) > 2:
+          self._slot(src == self.bus, dat[2])
+        if addr in BRAKE_WATCH and src == self.bus and len(dat) > BRAKE_WATCH[addr]:
+          v = dat[BRAKE_WATCH[addr]]
+          old = self.brake_seen.get(addr)
+          if old is not None and v != old and self.phase in ("check", "sending", "winding_down") and len(self.brake_changes) < 12:
+            self.brake_changes.append(f"{addr:#05x} b{BRAKE_WATCH[addr]} {old:#04x}->{v:#04x} @ {self._t_send():.2f}s")
+          self.brake_seen[addr] = v
         if addr in (SPAS1_ADDR, SPAS2_ADDR):
           if src == self.bus:
             self.car_frames += 1
@@ -339,6 +360,8 @@ class ParkProbe:
               self.mdps_max = max(self.mdps_max, st)
               if st == 5 and self.t5 is None and self.handshake_ns:
                 self.t5 = round((self.now_ns - self.handshake_ns) / 1e9, 2)
+              if st == 4 and self.t4 is None and self.handshake_ns:
+                self.t4 = round((self.now_ns - self.handshake_ns) / 1e9, 2)
             self.mdps_state = st
             self.changed = True
         elif src == 1 and not 0x700 <= addr < 0x800:
@@ -354,6 +377,17 @@ class ParkProbe:
               self.reply = "pending" if dat[3] == 0x78 else f"refused (NRC {dat[3]:#04x})"
         elif addr == self.diag_addr and src in (128, 129):
           self.tx_echoed["uds"] += 1
+
+  def _slot(self, car: bool, cnt: int) -> None:
+    """0x165 slot race, in bus order (our frames come back as panda echoes). A receiver that takes only counter = last + 1
+    gets ours when ours comes first and drops the car's repeat; a car frame with counter = last + 1 means the car's frame
+    (parking system off, state 3) won that slot. Counted while we ask for 4 (hs) or 5 (act)."""
+    last, self.slot_last = self.slot_last, cnt
+    st = self.last.get("state", 3) if self.phase == "sending" and self.mode == "angle" else 3
+    if last is None or st < 4 or cnt != (last + 1) % 256:
+      return
+    key = ("hs_" if st == 4 else "act_") + ("car" if car else "ours")
+    self.slots[key] += 1
 
   def update_bus0(self, tec: int, bus_off_cnt: int) -> None:
     """Bus 0 health from pandaStates (card), for the reach test's error stop."""
@@ -462,6 +496,8 @@ class ParkProbe:
     self.mdps_changes, self.mdps_max, self.handshake_ns, self.t5 = [], 0, 0, None
     self.max_angle_move, self.last = 0., {}
     self.real_165_changes, self.reach_sent = [], {"lead": 0, "own": 0}
+    self.t4, self.hs_loops, self.hs_loops4, self.hs_drops, self._hs_prev = None, 0, 0, 0, None
+    self.brake_changes, self.slots, self.slot_last = [], {"hs_ours": 0, "hs_car": 0, "act_ours": 0, "act_car": 0}, None
     self.bus0_tec_max, self.bus0_busoff_start = self.bus0_tec, self.bus0_busoff
     self.a0 = self.cs_angle
     self.reach_b5 = self.mdps_raw
@@ -780,11 +816,16 @@ class ParkProbe:
         return self._angle_stop(f"EPS ABORTED: parking mode went to {raw} (7 = aborted) at {t:.2f} s ({step}).", now_nanos)
       if self.t5 is not None and st != 5 and angle_at(t)[1] == 5:
         return self._angle_stop(f"DROPPED: EPS went active (5) {self.t5:.2f} s after our handshake, then to {raw} at {t:.2f} s " +
-                                f"({step}). Wheel moved +{self.angle_max:.1f} / {self.angle_min:.1f} deg before that. The real " +
-                                "unit's frames probably pulled it out.", now_nanos)
-      if self.t5 is None and ths > ANGLE_ACTIVE_WAIT_S:
-        return self._angle_stop(f"NOT ACTIVE: EPS parking mode is {raw}, never reached 5 within {ANGLE_ACTIVE_WAIT_S} s of the " +
-                                "handshake (it showed 4 in the Reach Test).", now_nanos)
+                                f"({step}). Wheel moved +{self.angle_max:.1f} / {self.angle_min:.1f} deg before that. " +
+                                self._diag_summary(), now_nanos)
+      if angle_at(t)[1] == 4:
+        self.hs_loops += 1
+        self.hs_loops4 += st == 4
+        self.hs_drops += self._hs_prev == 4 and st != 4
+        self._hs_prev = st
+      if self.t5 is None and t > ANGLE_HANDSHAKE_S[1] + ANGLE_ACTIVE_WAIT_S:
+        return self._angle_stop(f"NOT ACTIVE: EPS parking mode is {raw}, never reached 5 within {ANGLE_ACTIVE_WAIT_S} s of our " +
+                                f"first state-5 frame (handshake started {ths:.2f} s ago). {self._diag_summary()}", now_nanos)
     if abs(self.cs_angle - self.a0) > ANGLE_MAX_MOVE:
       return self._angle_stop(f"STOPPED: wheel at {self.cs_angle:.1f} deg, more than {ANGLE_MAX_MOVE:.0f} deg from the start " +
                               f"({self.a0:.1f}), at {t:.2f} s ({step}).", now_nanos)
@@ -795,7 +836,7 @@ class ParkProbe:
       return []
     step, state, offset = angle_at(t)
     if state == 4 and not self.handshake_ns:
-      self.handshake_ns = now_nanos
+      self.handshake_ns, self._hs_prev = now_nanos, self.mdps_state
     if state >= 4:
       move = self.cs_angle - self.a0
       self.max_angle_move = max(self.max_angle_move, abs(move))
@@ -810,6 +851,20 @@ class ParkProbe:
     self.last = {"t": round(t, 2), "step": step, "state": state, "req": round(angle, 1)}
     return self._spas(step, state, angle, lead=True, s2_step=s2_step, blinker=True)
 
+  def _diag_summary(self) -> str:
+    sl = self.slots
+    if self.t4 is None:
+      hs = "Handshake: the EPS never showed 4 during our 1 s of 4."
+    else:
+      pct = round(100 * self.hs_loops4 / self.hs_loops) if self.hs_loops else 0
+      hs = (f"Handshake: EPS showed 4 {self.t4:.2f} s in, was at 4 for {pct}% of our 1 s of 4 and fell back from 4 " +
+            f"{self.hs_drops} time(s).")
+    race = (f"0x165 slots the car's own 'off' frames won: handshake {sl['hs_car']} of {sl['hs_car'] + sl['hs_ours']}, " +
+            f"active {sl['act_car']} of {sl['act_car'] + sl['act_ours']}.")
+    brake = ("Brake side: " + "; ".join(self.brake_changes) + ".") if self.brake_changes else \
+            "Brake side (0x0F5 b24, 0x175 b17): no change (in the car's own runs both go 03 -> 05 with the EPS's 4)."
+    return f"{hs} {race} {brake}"
+
   def _angle_finish(self) -> None:
     if self.reach_verdict:
       return
@@ -818,9 +873,9 @@ class ParkProbe:
     if self.angle_max >= 4.0 and self.angle_min <= -4.0:
       self.reach_verdict = f"STEERED: EPS went {t5}, and the wheel followed our angle: {got}. No hardware needed so far."
     elif self.max_angle_move >= 1.0:
-      self.reach_verdict = f"PARTLY: EPS went {t5}, but the wheel only moved {got}."
+      self.reach_verdict = f"PARTLY: EPS went {t5}, but the wheel only moved {got}. {self._diag_summary()}"
     else:
-      self.reach_verdict = f"HELD, NO MOVE: EPS went {t5}, but the wheel didn't follow: {got}."
+      self.reach_verdict = f"HELD, NO MOVE: EPS went {t5}, but the wheel didn't follow: {got}. {self._diag_summary()}"
 
   def _reach_finish(self) -> None:
     if self.reach_verdict:
@@ -934,4 +989,9 @@ class ParkProbe:
       "bus0_tec_max": self.bus0_tec_max,
       "angle_max": round(self.angle_max, 1),
       "angle_min": round(self.angle_min, 1),
+      "eps_t4": self.t4,
+      "hs_at4_pct": round(100 * self.hs_loops4 / self.hs_loops) if self.hs_loops else None,
+      "hs_drops": self.hs_drops,
+      "brake_changes": self.brake_changes,
+      "slots": self.slots,
     }

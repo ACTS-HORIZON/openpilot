@@ -154,11 +154,12 @@ class HyundaiSettings(BrandSettings):
 
   def _angle_description(self) -> str:
     lines = [tr("Car in P, foot on the brake, hands OFF, wheel within 5 deg of center. Leaves the parking unit running " +
-                "(no diagnostics) and sends our parking frames on bus 0 for about 10 s: ready, handshake, then active at " +
+                "(no diagnostics) and sends our parking frames on bus 0 for about 11 s: ready, handshake held 1 s, then active at " +
                 "the angle the wheel is at, then +5 deg, back, -5 deg, back. THE WHEEL WILL TURN by itself, up to 5 deg " +
                 "each way: keep hands and knees clear. Stops if the EPS doesn't go active or drops out, the wheel goes more " +
                 "than 8 deg from the start, you touch the wheel, leave P, or bus errors. The cluster's parking display may " +
-                "flash and a turn signal may blink (the real unit asks for one too). Try 2: copies the real unit's timing. " +
+                "flash and the right turn signal blinks (the real unit asks for it too). Try 3: holds the handshake 1 s and " +
+                "reports which frames the steering saw and whether the brake side joined. " +
                 "Screenshot when it shows a result. A car restart clears anything odd.")]
     st = self.probe_status
     if st is None:
@@ -169,6 +170,13 @@ class HyundaiSettings(BrandSettings):
         st.get("eps_b5") or "--", st.get("car_frames_1s")))
       return "\n".join(lines)
     lines += self._spas_lines(st)
+    sl = st.get("slots") or {}
+    lines.append(tr("EPS first 4 at {} s, first 5 at {} s; at 4 for {}% of the handshake, fell back {} time(s)").format(
+      st.get("eps_t4"), st.get("eps_t5"), st.get("hs_at4_pct"), st.get("hs_drops")))
+    lines.append(tr("0x165 slots won by the car's 'off' frames: handshake {} of {}, active {} of {}").format(
+      sl.get("hs_car"), (sl.get("hs_car") or 0) + (sl.get("hs_ours") or 0), sl.get("act_car"),
+      (sl.get("act_car") or 0) + (sl.get("act_ours") or 0)))
+    lines.append(tr("Brake side: {}").format("; ".join(st.get("brake_changes") or []) or tr("no change")))
     lines.append(tr("Wheel vs start while asking: furthest left +{}  furthest right {} deg (asked +5 / -5)").format(
       st.get("angle_max"), st.get("angle_min")))
     return "\n".join(lines)
