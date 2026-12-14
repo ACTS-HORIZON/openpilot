@@ -25,6 +25,15 @@ not met. This hunts for that condition, reading and logging every reply:
 Runs in the startup query's ELM327 mode with bus 1 on the OBD port (the mode where the unit answers), in its own
 thread with its own CAN socket so card keeps running; card sends our frames. The ELM327 safety mode only lets
 8-byte frames to 0x6xx/0x7xx out, so nothing else can be sent. Leaving P or moving stops it (restore first).
+
+DID Read Scan (command "didscan", Dec 14): read only. Sends nothing but 22 (ReadDataByIdentifier, one DID per
+request) and the ISO-TP flow control (30 00 00) a long answer needs, in the default session: no session change, no
+2E / 31 / 27 / 28 / 11, nothing to restore. Same ELM327 mode, bus 1 on the OBD port. Order:
+  1. EPS (0x7D4 -> 0x7DC, MDPS, where the ~409 LKA torque limit is enforced): 22 F100-F1FF (identification)
+  2. parking unit (0x7B1): 22 F100-F1FF
+  3. EPS: every other DID, 0000-FFFF (~25 min; Stop any time, what it found so far stays)
+Every answer is classed: readable (62, data logged), exists but refused (7F 22 with 33 security, 22 conditions,
+7E/7F session or F3), not there (7F 22 31), no reply. Every frame also lands in the rlog for offline decoding.
 """
 import queue
 import threading
@@ -36,6 +45,7 @@ from opendbc.car.can_definitions import CanData
 GearShifter = structs.CarState.GearShifter
 
 PARK_ADDR = 0x7B1
+EPS_ADDR = 0x7D4     # MDPS, answers on 0x7DC through the OBD port only
 ADAS_ADDR = 0x730
 CORNER_ADDR = 0x7B7  # rear corner radar, on E-CAN (bus 0)
 SPAS1_ADDR = 0x165
@@ -56,6 +66,13 @@ COMM_FORMS = ((0x03, 0x01), (0x01, 0x01), (0x03, 0x02), (0x01, 0x02), (0x03, 0x0
 SWEEP_SESSIONS = (0x04,) + tuple(range(0x40, 0x7F))
 
 RUNNING = ("running",)
+
+SCAN_REPLY_S = 0.25
+SCAN_NOREPLY_ABORT = 25   # this many no-replies in a row: the unit stopped answering, stop
+ID_DIDS = range(0xF100, 0xF200)
+SCAN_PLAN = ((EPS_ADDR, "EPS", ID_DIDS), (PARK_ADDR, "parking unit", ID_DIDS),
+             (EPS_ADDR, "EPS", [d for d in range(0x10000) if not 0xF100 <= d <= 0xF1FF]))
+SCAN_KEEP = 300
 
 
 def nrc_name(code: int) -> str:
@@ -94,6 +111,8 @@ class ConditionHunt:
     self.t0 = 0.
     self.spas = 0
     self.touched: set[tuple[int, int]] = set()
+    self.locked: list[str] = []
+    self.scan: dict = {}
 
   # *** card side ***
   def update_state(self, CS) -> None:
@@ -113,7 +132,7 @@ class ConditionHunt:
     if cmd == "stop":
       self._stop.set()
       return True
-    if self.phase == "running" or cmd != "hunt":
+    if self.phase == "running" or cmd not in ("hunt", "didscan"):
       return False
     if self.cs_gear != GearShifter.park or abs(self.cs_v) > MAX_SPEED:
       self.phase, self.reason = "refused", "car must be in P and stopped"
@@ -131,7 +150,8 @@ class ConditionHunt:
     self.changed = False
     return {"phase": self.phase, "mode": self.mode, "reason": self.reason, "verdict": self.verdict,
             "sessions_ok": self.sessions_ok, "positives": self.positives, "lines": self.lines[-80:],
-            "elm_on": self.elm_on, "t": round(time.monotonic() - self.t0, 1) if self.t0 else 0.}
+            "elm_on": self.elm_on, "t": round(time.monotonic() - self.t0, 1) if self.t0 else 0.,
+            "locked": self.locked[-SCAN_KEEP:], "scan": self.scan}
 
   # *** thread ***
   def _line(self, s: str) -> None:
@@ -232,7 +252,10 @@ class ConditionHunt:
     self.t0 = time.monotonic()
     self.recv = sock_factory()
     try:
-      self._hunt()
+      if self.mode == "didscan":
+        self._scan()
+      else:
+        self._hunt()
     except StopHunt as e:
       self.reason = str(e)
       self._line(f"STOPPED: {e}")
@@ -252,6 +275,8 @@ class ConditionHunt:
         self.changed = True
 
   def _restore(self) -> None:
+    if self.mode == "didscan":
+      return  # only 22 was sent, in the default session: nothing to restore
     for addr, bus in sorted(self.touched):
       self._send(addr, bus, b"\x02\x10\x01")
     if self.touched:
@@ -353,7 +378,71 @@ class ConditionHunt:
     elif took.get(OBD_BUS) is False:
       self.notes.append("corner radar refused 28 00 01 both ways, so the gateway test can't tell")
 
+  def _elm_on(self) -> None:
+    self.want_elm = True
+    end = time.monotonic() + ELM_TIMEOUT_S
+    while not self.elm_on:
+      self._guard()
+      if time.monotonic() > end:
+        raise StopHunt("pandad never confirmed the ELM327 / OBD mode")
+      time.sleep(0.05)
+    self._line("ELM327 mode on, bus 1 on the OBD port")
+    self._drain(SETTLE_S)
+
+  def _scan(self) -> None:
+    self._elm_on()
+    total = sum(len(d) for _, _, d in SCAN_PLAN)
+    sc = {"step": "", "did": "", "done": 0, "total": total, "readable": 0, "refused": 0, "absent": 0, "noreply": 0,
+          "rate": 0.}
+    self.scan = sc
+    for step, (addr, label, dids) in enumerate(SCAN_PLAN, 1):
+      sc["step"] = f"{step}/{len(SCAN_PLAN)} {label} {dids[0]:04X}-{dids[-1]:04X}"
+      self._line(f"step {sc['step']} ({addr:#x}), {len(dids)} DIDs")
+      before = (sc["readable"], sc["refused"], sc["absent"], sc["noreply"])
+      t_step, quiet = time.monotonic(), 0
+      for i, did in enumerate(dids):
+        body = self._ask(addr, OBD_BUS, bytes([3, 0x22, did >> 8, did & 0xFF]), wait=SCAN_REPLY_S)
+        if body is not None and body[0] == 0x7F and len(body) >= 3 and body[2] == 0x21:  # busy, ask once more
+          time.sleep(0.05)
+          body = self._ask(addr, OBD_BUS, bytes([3, 0x22, did >> 8, did & 0xFF]), wait=SCAN_REPLY_S)
+        sc["done"] += 1
+        sc["did"] = f"{did:04X}"
+        if body is None:
+          sc["noreply"] += 1
+          quiet += 1
+          if quiet >= SCAN_NOREPLY_ABORT:
+            raise StopHunt(f"{label} stopped answering at {did:04X} ({quiet} requests in a row with no reply)")
+          continue
+        quiet = 0
+        if body[0] == 0x62:
+          sc["readable"] += 1
+          data = body[3:]
+          txt = data.rstrip(b"\x00 ").decode("ascii", "replace")
+          shown = f"'{txt}'" if txt and all(32 <= c < 127 for c in data.rstrip(b"\x00 ")) else data[:40].hex(" ")
+          if len(self.positives) < SCAN_KEEP:
+            self.positives.append(f"{label} {did:04X} ({len(data)} B): {shown}")
+          self._line(f"  {label} {did:04X} READ ({len(data)} B): {shown}")
+        elif body[0] == 0x7F and len(body) >= 3 and body[2] == 0x31:
+          sc["absent"] += 1
+        else:
+          sc["refused"] += 1
+          if len(self.locked) < SCAN_KEEP:
+            self.locked.append(f"{label} {did:04X}: {self._desc(body)}")
+        if i % 50 == 49:
+          sc["rate"] = round((i + 1) / max(time.monotonic() - t_step, 0.01), 1)
+          self.changed = True
+      after = (sc["readable"], sc["refused"], sc["absent"], sc["noreply"])
+      d = [a - b for a, b in zip(after, before, strict=True)]
+      self._line(f"step {step} done in {time.monotonic() - t_step:.0f} s: {d[0]} readable, {d[1]} refused, " +
+                 f"{d[2]} not there, {d[3]} no reply")
+
   def _verdict(self) -> str:
+    if self.mode == "didscan":
+      sc = self.scan
+      if not sc:
+        return "Nothing scanned."
+      return (f"{sc['readable']} readable, {sc['refused']} exist but refused, {sc['absent']} not there, " +
+              f"{sc['noreply']} no reply, {sc['done']} of {sc['total']} DIDs asked.")
     notes = "".join(f" Note: {n}." for n in self.notes)
     if self.positives:
       return "FOUND: " + "; ".join(self.positives) + notes

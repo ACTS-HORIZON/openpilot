@@ -347,7 +347,7 @@ class Car:
           self.startup_check.command("stop", now_nanos)
           self.hunt.command("stop", hunt_can_recv)
           accepted = self.park_probe.command("stop", now_nanos, park_probe_cmd[1])
-        elif park_probe_cmd[0] == "hunt":
+        elif park_probe_cmd[0] in ("hunt", "didscan"):
           accepted = not probe_running and not startup_running and self.hunt.command(park_probe_cmd[0], hunt_can_recv)
           self.hunt.changed = True
         elif park_probe_cmd[0] == "startup":

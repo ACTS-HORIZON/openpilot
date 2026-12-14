@@ -95,21 +95,63 @@ class HyundaiSettings(BrandSettings):
     self.angle_status_item.set_right_value(self._angle_right_value)
     self.angle_button = simple_button_item_sp(lambda: tr("Angle Test"), callback=lambda: self._probe_command("angle"), button_width=500)
 
+    # horizonpilot TEST: DID Read Scan: 22 only (read), EPS + parking unit, through the OBD port. Hunt thread, mode "didscan"
+    self.scan_status_item = ListItemSP(title=lambda: tr("DID Read Scan (EPS, read only)"), description=self._scan_description)
+    self.scan_status_item.set_right_value(self._scan_right_value)
+    self.scan_button = simple_button_item_sp(lambda: tr("Read Scan"), callback=lambda: self._probe_command("didscan"), button_width=500)
+
     # horizonpilot TEST: Reset Test (try 4): 10 03 + 11 01 to the parking unit, compressed angle test while it reboots
     self.reset_status_item = ListItemSP(title=lambda: tr("Reset Test (parked, unit rebooted)"), description=self._reset_description)
     self.reset_status_item.set_right_value(lambda: self._angle_right_value("reset"))
     self.reset_button = simple_button_item_sp(lambda: tr("Reset Test"), callback=lambda: self._probe_command("reset"), button_width=500)
 
-    self.items = [self.longitudinal_tuning_item, self.reset_status_item, self.reset_button,
+    self.items = [self.longitudinal_tuning_item, self.scan_status_item, self.scan_button, self.reset_status_item, self.reset_button,
                   self.angle_status_item, self.angle_button, self.reach_status_item, self.reach_button,
                   self.hunt_status_item, self.hunt_button, self.ign_status_item, self.ign_buttons,
                   self.probe_status_item, self.probe_buttons, self.probe_stop,
                   self.startup_status_item, self.startup_button,
                   self.precond_status_item, self.precond_buttons, self.precond_classic_item]
 
+  def _scan_right_value(self) -> str:
+    st = self.hunt_status
+    if st is None or st.get("mode") != "didscan":
+      return ""
+    if st.get("phase") == "running":
+      sc = st.get("scan") or {}
+      return tr("{} / {}").format(sc.get("done", 0), sc.get("total", 0))
+    return {"done": tr("Done"), "aborted": tr("Stopped"), "refused": tr("Not started")}.get(st.get("phase"), "")
+
+  def _scan_description(self) -> str:
+    lines = [tr("Car in P, READY, parked. Read only: sends only 22 (read data by ID) through the OBD port, no session " +
+                "change, nothing written. Reads the EPS (0x7D4) IDs F100-F1FF, then the parking unit's, then every other " +
+                "EPS ID 0000-FFFF (about 25 min). Stop any time; what it found stays. An openpilot alert may show while " +
+                "it runs. Screenshot when it stops (scroll for the list).")]
+    st = self.hunt_status
+    if st is None or st.get("mode") != "didscan":
+      return "\n".join(lines)
+    sc = st.get("scan") or {}
+    if st.get("reason"):
+      lines.append(tr("Reason: {}").format(st.get("reason")))
+    if st.get("verdict"):
+      lines.append(tr("VERDICT: {}").format(st.get("verdict")))
+    if sc:
+      lines.append(tr("Step {}   at {}   {} / {} asked   {}/s").format(sc.get("step"), sc.get("did"), sc.get("done"),
+                                                                       sc.get("total"), sc.get("rate")))
+      lines.append(tr("Readable {}   refused {}   not there {}   no reply {}").format(
+        sc.get("readable"), sc.get("refused"), sc.get("absent"), sc.get("noreply")))
+    pos = st.get("positives") or []
+    if pos:
+      lines.append(tr("READABLE ({}):").format(len(pos)))
+      lines += pos
+    locked = st.get("locked") or []
+    if locked:
+      lines.append(tr("EXIST BUT REFUSED ({}):").format(len(locked)))
+      lines += locked
+    return "\n".join(lines)
+
   def _hunt_right_value(self) -> str:
     st = self.hunt_status
-    if st is None:
+    if st is None or st.get("mode") == "didscan":
       return ""
     return {"running": tr("Running"), "done": tr("Done"), "aborted": tr("Stopped"), "refused": tr("Not started")}.get(st.get("phase"), "")
 
@@ -124,7 +166,7 @@ class HyundaiSettings(BrandSettings):
                 "until Parking Collision-avoidance Assist turns off and run it again. " +
                 "Screenshot when it says Done (scroll for the full list).")]
     st = self.hunt_status
-    if st is None:
+    if st is None or st.get("mode") == "didscan":
       return "\n".join(lines)
     if st.get("reason"):
       lines.append(tr("Reason: {}").format(st.get("reason")))
@@ -493,6 +535,10 @@ class HyundaiSettings(BrandSettings):
     self.reach_status_item.show_description(True)
     self.reach_button.set_visible(self.precond_available)
     self.reach_button.action_item.set_enabled(self.probe_status is not None)
+    self.scan_status_item.set_visible(self.precond_available)
+    self.scan_status_item.show_description(True)
+    self.scan_button.set_visible(self.precond_available)
+    self.scan_button.action_item.set_enabled(self.probe_status is not None)
     self.hunt_status_item.set_visible(self.precond_available)
     self.hunt_status_item.show_description(True)
     self.hunt_button.set_visible(self.precond_available)
