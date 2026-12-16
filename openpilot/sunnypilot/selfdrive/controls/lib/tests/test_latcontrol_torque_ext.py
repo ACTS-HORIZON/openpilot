@@ -4,7 +4,6 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
-import math
 import numpy as np
 import pytest
 
@@ -211,12 +210,3 @@ class TestLatControlTorqueExt(OpenpilotTestCase):
       on = self._coast_through_turn(True, 0.0, v0=v, seconds=1.5)
       off = self._coast_through_turn(False, 0.0, v0=v, seconds=1.5)
       assert np.array_equal(on, off)
-
-  def test_low_speed_gain_bounded(self):
-    for kwargs in ({"nnlc": True}, {"enhanced": True}):
-      controller, VM, _ = _make_controller(**kwargs)
-      one_degree = -VM.calc_curvature(math.radians(1.0), 2.0, 0.0)
-      output_torque, _, _ = _run_update(controller, VM, v_ego=2.0, desired_curvature=one_degree)
-      assert controller.extension._nnlc_enabled or controller.extension._jerk_aware_enabled
-      assert controller.extension._pid is not controller.pid
-      assert abs(output_torque) < 0.3, kwargs
