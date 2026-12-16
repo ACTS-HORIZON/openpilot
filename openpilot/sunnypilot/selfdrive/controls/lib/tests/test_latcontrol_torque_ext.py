@@ -4,6 +4,7 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import math
 import numpy as np
 import pytest
 
@@ -81,38 +82,38 @@ def _run_update(controller, VM, v_ego=30, desired_curvature=0.5, a_ego=0.0, stee
 
 class TestLatControlTorqueExt(OpenpilotTestCase):
   def test_init_enhanced_only(self):
-    controller, VM, _ = _make_controller(enhanced=True, nnlc=False)
+    controller, _, _ = _make_controller(enhanced=True, nnlc=False)
     assert controller.extension._jerk_aware_enabled
     assert not controller.extension.enabled  # NNLC disabled
 
   def test_init_nnlc_only(self):
-    controller, VM, _ = _make_controller(enhanced=False, nnlc=True)
+    controller, _, _ = _make_controller(enhanced=False, nnlc=True)
     assert not controller.extension._jerk_aware_enabled
     assert controller.extension.enabled
 
   def test_init_neither(self):
-    controller, VM, _ = _make_controller(enhanced=False, nnlc=False)
+    controller, _, _ = _make_controller(enhanced=False, nnlc=False)
     assert not controller.extension._jerk_aware_enabled
     assert not controller.extension.enabled
 
   def test_init_both_no_crash(self):
-    controller, VM, _ = _make_controller(enhanced=True, nnlc=True)
+    controller, _, _ = _make_controller(enhanced=True, nnlc=True)
     assert not controller.extension._jerk_aware_enabled
     assert not controller.extension.enabled
 
   def test_update_enhanced_only(self):
     controller, VM, _ = _make_controller(enhanced=True, nnlc=False)
-    output_torque, _, pid_log = _run_update(controller, VM)
+    _, _, pid_log = _run_update(controller, VM)
     assert pid_log.active
 
   def test_update_neither(self):
     controller, VM, _ = _make_controller(enhanced=False, nnlc=False)
-    output_torque, _, pid_log = _run_update(controller, VM)
+    _, _, pid_log = _run_update(controller, VM)
     assert pid_log.active
 
   def test_update_both_no_crash(self):
     controller, VM, _ = _make_controller(enhanced=True, nnlc=True)
-    output_torque, _, pid_log = _run_update(controller, VM)
+    _, _, pid_log = _run_update(controller, VM)
     assert pid_log.active
 
   def test_friction_speed_aware_selection(self):
@@ -210,3 +211,12 @@ class TestLatControlTorqueExt(OpenpilotTestCase):
       on = self._coast_through_turn(True, 0.0, v0=v, seconds=1.5)
       off = self._coast_through_turn(False, 0.0, v0=v, seconds=1.5)
       assert np.array_equal(on, off)
+
+  def test_low_speed_gain_bounded(self):
+    for kwargs in ({"nnlc": True}, {"enhanced": True}):
+      controller, VM, _ = _make_controller(**kwargs)
+      one_degree = -VM.calc_curvature(math.radians(1.0), 2.0, 0.0)
+      output_torque, _, _ = _run_update(controller, VM, v_ego=2.0, desired_curvature=one_degree)
+      assert controller.extension._nnlc_enabled or controller.extension._jerk_aware_enabled
+      assert controller.extension._pid is not controller.pid
+      assert abs(output_torque) < 0.3, kwargs
